@@ -38,7 +38,7 @@ EYECONTACT_MODELS_DIR=/path/to/model-assets sh macapp/build.sh dist-models
 
 The application also includes source for its own virtual camera. A build with the extension requires Apple Developer ID signing, provisioning, and a shared App Group. The build script lists the necessary environment variables. [Apple's camera extension guide](https://developer.apple.com/documentation/coremediaio/creating-a-camera-extension-with-core-media-i-o) · [OBS virtual camera help](https://obsproject.com/kb/virtual-camera-troubleshooting)
 
-The running output can be checked from a second process without saving video. With the installed app publishing frames and camera access already granted, run:
+The running output can be checked from a second process without saving video. With the installed app publishing frames and macOS camera access granted to the process running the check, run:
 
 ```sh
 "/Applications/Eye Contact.app/Contents/MacOS/EyeContact" --check-virtual-camera
@@ -65,6 +65,8 @@ for mode in vision nvidia optimized optimized nvidia vision; do
     "dist-models/Eye Contact.app/Contents/Resources" "$mode"
 done
 ```
+
+In a 52-frame 720p replay on an M5 Mac, the optimized pipeline corrected all 44 unobstructed frames and left eight deliberately occluded frames untouched. Against the Windows Broadcast 2.3.0 output, mean eye-region RGB error fell from 2.50 to 1.18 intensity levels on stationary frames and from 2.39 to 1.55 during synthetic fast motion, compared with the Vision-based path. In one six-run comparison on the same machine, median processing time was 34.6 ms per frame with the optimized path, 36.2 ms with the experimental NVIDIA path, and 41.5 ms with the Vision-based path. These timings cover processing through rendering. Camera capture, conferencing latency, and whole-system power were outside this benchmark.
 
 ## License
 

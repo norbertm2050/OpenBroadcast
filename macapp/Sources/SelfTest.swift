@@ -15,7 +15,7 @@ enum SelfTest {
             .flatMap(CameraEndpoint.init(rawValue:)) ?? .obs
         guard let camera = CMIODevice.find(selected),
               let device = discovery.devices.first(where: { $0.uniqueID == camera.uid || $0.localizedName == camera.name }) else {
-            throw MediaError("No enabled Eye Contact or OBS virtual camera was found.")
+            throw MediaError("\(selected.rawValue) could not be opened for readback.")
         }
         let session = AVCaptureSession()
         let input = try AVCaptureDeviceInput(device: device)
@@ -32,10 +32,10 @@ enum SelfTest {
         session.startRunning()
         guard session.isRunning else { throw MediaError("Virtual camera session did not start.") }
         let clock = ProcessInfo.processInfo
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
+        Thread.sleep(forTimeInterval: 1)
         let start = clock.systemUptime
         queue.sync { reader.frames = 0 }
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 5))
+        Thread.sleep(forTimeInterval: 5)
         let result = queue.sync { (reader.frames, reader.width, reader.height) }
         let duration = clock.systemUptime - start
         session.stopRunning()

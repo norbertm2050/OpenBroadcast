@@ -40,6 +40,7 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         let pixels: CVPixelBuffer
         let tracking: FrameTracking
         let receivedAt: TimeInterval
+        let capturedAt: TimeInterval
     }
 
     private struct InputCounts {
@@ -91,6 +92,7 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var videoOutput: AVCaptureVideoDataOutput?
     private var runtimeObserver: NSObjectProtocol?
     private var monitor: DispatchSourceTimer?
+    private var streamingActivity: NSObjectProtocol?
     private var pipeline: FramePipeline?
     private var pipelineAssets: URL?
     private var pipelineEndpoint: CameraEndpoint?
@@ -188,6 +190,9 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             }
             capture.startRunning()
             guard capture.isRunning else { throw MediaError("摄像头未能启动") }
+            streamingActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Publishing live camera video"
+            )
             let now = ProcessInfo.processInfo.systemUptime
             outputCounts = OutputCounts()
             lastReport = now
@@ -240,6 +245,8 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private func close() {
         monitor?.cancel()
         monitor = nil
+        if let streamingActivity { ProcessInfo.processInfo.endActivity(streamingActivity) }
+        streamingActivity = nil
         if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
         runtimeObserver = nil
         videoOutput?.setSampleBufferDelegate(nil, queue: nil)
@@ -335,7 +342,8 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             inputCounts.received += 1
             inputCounts.lastArrival = now
             if pendingFrame != nil { inputCounts.replaced += 1 }
-            pendingFrame = PendingFrame(output: output, pixels: pixels, tracking: tracking, receivedAt: now - captureAge)
+            pendingFrame = PendingFrame(output: output, pixels: pixels, tracking: tracking,
+                                        receivedAt: now, capturedAt: now - captureAge)
             guard !frameTaskScheduled else { return false }
             frameTaskScheduled = true
             return true
@@ -382,7 +390,7 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             outputCounts.accepted += 1
             if corrected { outputCounts.corrected += 1 }
             outputCounts.lastCorrected = corrected
-            outputCounts.frameAges.append((published - next.receivedAt) * 1000)
+            outputCounts.frameAges.append((published - next.capturedAt) * 1000)
         } catch {
             fail(error.localizedDescription)
         }

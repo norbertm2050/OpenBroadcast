@@ -4,7 +4,7 @@
 
 OpenBroadcast is a macOS menu-bar app for offline eye contact correction in video calls. It sends 720p video to an OBS virtual camera or a separately signed Core Media I/O camera extension. In a model-equipped build, correction uses the NVIDIA Broadcast Eye Contact encoder and decoder.
 
-The Mac pipeline can use the matching NVIDIA face detector, 126-point face landmarks, and 3D perspective normalization. Tracking can locate the next frame while the current frame is being corrected. The app replaces older waiting frames, uses Metal-backed Core Image to warp and blend, and reopens capture once if the input stalls. The menu offers correction strength, range, occlusion protection and centered zoom. A build with only the gaze model pair uses Apple Vision for eye localization.
+The Mac pipeline can use the matching NVIDIA face detector, 126-point face landmarks, and 3D perspective normalization. Tracking can locate the next frame while the current frame is being corrected. The app replaces older waiting frames, uses Metal-backed Core Image to warp and blend, and reopens capture once if the input stalls. The late-frame correction cutoff measures time spent in the application so a camera's own delivery latency does not disable correction. The menu offers correction strength, range, occlusion protection and centered zoom. A build with only the gaze model pair uses Apple Vision for eye localization.
 
 ## Install
 

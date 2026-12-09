@@ -1,25 +1,32 @@
 # OpenBroadcast for Apple Silicon
 
-[Download Eye Contact for macOS](https://github.com/norbertm2050/OpenBroadcast/releases/latest/download/OpenBroadcast-macOS-arm64.zip)
+**macOS 0.4.7 source preview (build 17).** This branch contains Swift source and build tools, not a downloadable 0.4.7 application. It does not replace the [existing releases](https://github.com/norbertm2050/OpenBroadcast/releases). No model weights, calibration data, video, or test images are included.
 
-OpenBroadcast is a macOS menu-bar app for offline eye contact correction in video calls. It sends 720p video to an OBS virtual camera or a separately signed Core Media I/O camera extension. In a model-equipped build, correction uses the NVIDIA Broadcast Eye Contact encoder and decoder.
+OpenBroadcast is a macOS menu-bar app that can send the camera image to a virtual camera. It runs locally. You can build and test the menu without any models. Passthrough requires a camera and a compatible virtual-camera endpoint; **eye contact correction additionally requires compatible Core ML models that you are authorized to use.**
 
-The Mac pipeline can use the matching NVIDIA face detector, 126-point face landmarks, and 3D perspective normalization. Tracking can locate the next frame while the current frame is being corrected. The app replaces older waiting frames, uses Metal-backed Core Image to warp and blend, and reopens capture once if the input stalls. The late-frame correction cutoff measures time spent in the application so a camera's own delivery latency does not disable correction. The menu offers correction strength, range, occlusion protection and centered zoom. A build with only the gaze model pair uses Apple Vision for eye localization.
+## Build and check the preview
 
-## Install
-
-Unzip the download and move **Eye Contact.app** to Applications. The public zip contains an ad-hoc-signed app. macOS may require opening the app once and then approving it in **System Settings → Privacy & Security**. The app includes passthrough. To enable correction, use **添加本地模型…** from its menu to select a folder containing compatible models you are authorized to use. The next section lists the expected files. [Apple's app launch guidance](https://support.apple.com/en-us/102445)
-
-## Build
-
-Use an Apple Silicon Mac with macOS 14 or later and the Xcode Command Line Tools.
+On an Apple Silicon Mac with macOS 14 or later and the Xcode Command Line Tools, use a new output directory:
 
 ```sh
-sh macapp/build.sh dist-local
-"dist-local/Eye Contact.app/Contents/MacOS/EyeContact" --menu-smoke-test
+EYECONTACT_INCLUDE_MODELS=0 sh macapp/build.sh dist-preview
+app="dist-preview/Eye Contact.app"
+codesign --verify --deep --strict "$app"
+"$app/Contents/MacOS/EyeContact" --menu-smoke-test
 ```
 
-The repository contains the application source and build tools. The downloadable app and source checkout contain no NVIDIA models or calibration data. Supply the following files at runtime or include them in a local build.
+The script writes an ad-hoc-signed app and a zip **locally**. The smoke test exercises the native menu and exits without starting capture. On a fresh model-free setup it reports `Eye Contact 0.4.7` and `local gaze models missing`. No installation is required. If you choose to open the app normally, start passthrough with **设备设置 → 启动原画面**. Passthrough does not redirect gaze.
+
+## Changes since 0.4.1
+
+- An occluded or unreliable eye is left untouched independently of the other eye. Returning eyes need two reliable observations before correction resumes. This reduces one-frame flashes during blinks, head rolls and partial occlusion; strong or uncertain poses can still pass through uncorrected.
+- On the full tracking path, the app tolerates a small amount of missing context at the frame edge only when the eye regions and their blend margin remain visible. It does not reuse the last corrected eye after tracking loss.
+- Camera pacing follows the media clock when available. Capture resolution can be requested at 480p, 720p or 1080p; diagnostics distinguish the request, the actual input frames and the virtual-camera output. What the camera delivers depends on the device and capture session.
+- In controlled model-equipped offline checks, a 52-frame sample and a 74-frame synthetic roll/occlusion sample matched the comparison build's rendered RGB on all 126 frames. The preview applied correction on 47/52 and 66/74 frames, respectively. In a separate recovery test at 5 and 6 observations/second, it withheld correction on the first valid sample and restored it on the second. These are fixture-specific checks, not user acceptance rates, live frame rates, or promises about all head poses. Those inputs and third-party assets are not distributed here.
+
+## Optional: bring your own models
+
+Choose **添加本地模型…** to select a folder containing the gaze encoder and decoder. These must use the tensor bindings in [EyeContactModel.swift](macapp/Sources/EyeContactModel.swift). With just that pair, the app uses Apple Vision to locate the eyes. The additional detector, landmarks model and geometry are used together by the [full frontend](macapp/Sources/NativeGazeFrontend.swift); the geometry schema is defined in [NativeGazeGeometry.swift](macapp/Sources/NativeGazeGeometry.swift). The expected layout is:
 
 ```text
 model-assets/
@@ -30,52 +37,23 @@ model-assets/
   frontend/nvidia-geometry.json
 ```
 
-The two gaze packages are required for correction. The three frontend files together enable NVIDIA-based perspective normalization. The application expects the tensor bindings in [EyeContactModel.swift](macapp/Sources/EyeContactModel.swift) and [NativeGazeFrontend.swift](macapp/Sources/NativeGazeFrontend.swift). The geometry schema is in [NativeGazeGeometry.swift](macapp/Sources/NativeGazeGeometry.swift).
+The build does not download these files. To run a model-equipped **local** offline replay, explicitly include authorized assets in a private build, then pass a directory of 1280 × 720 sRGB PNG frames in filename order and a new output directory:
 
 ```sh
-EYECONTACT_MODELS_DIR=/path/to/model-assets sh macapp/build.sh dist-models
+EYECONTACT_INCLUDE_MODELS=1 EYECONTACT_MODELS_DIR=/path/to/model-assets \
+  sh macapp/build.sh dist-local-models
+"dist-local-models/Eye Contact.app/Contents/MacOS/EyeContact" \
+  --optimized-sequence /path/to/png-frames /path/to/new-output
 ```
 
-## Use
+The command writes PNGs and reports timing and correction status for each frame. With the full frontend, `--native-sequence` runs the reference path. [The optional benchmark](scripts/benchmark_flows.swift) compares Vision, native and optimized paths on the same inputs. These offline measurements exclude physical capture, virtual-camera transport and the conferencing app.
 
-1. Activate an available camera extension. Choose **OBS Virtual Camera** or **GhaustCam** in Eye Contact under **设备设置 → 虚拟摄像头** and in the video conferencing app.
-2. Use **视线校正** to start correction or **设备设置 → 启动原画面** to test passthrough. Grant camera access when macOS asks.
-3. Use **校正设置** to adjust correction. Use **设备设置 → 居中裁切** to change framing. **复制运行诊断** copies rates, drops, and processing timing without recording video. **测试虚拟摄像头** reads the camera output for five seconds and reports the sample rate when you next open the menu.
+## Virtual cameras and diagnostics
 
-For OBS, activate its camera once from OBS Studio, stop the output in OBS, and quit OBS. For GhaustCam, install it from the Mac App Store, enable its camera extension, and leave its own video producer stopped. Eye Contact writes directly to the chosen extension. GhaustCam expects 1080p output. Eye Contact performs that scaling only at output.
+For **OBS Virtual Camera**, activate the virtual camera once in OBS Studio, stop its output and quit OBS before using Eye Contact as the producer. For **GhaustCam**, enable its camera extension and stop its own video producer first. Choose the same output under **设备设置 → 虚拟摄像头** and in the conferencing app. OBS output is 720p and GhaustCam output is 1080p, independently of camera input resolution. The provided source for the separate Eye Contact camera extension requires Developer ID signing, provisioning and a shared App Group to embed and activate; the default ad-hoc build does not install it.
 
-The application also includes source for its own virtual camera. A build with this extension requires Apple Developer ID signing, provisioning, and a shared App Group. The build script lists the necessary environment variables. [Apple's camera extension guide](https://developer.apple.com/documentation/coremediaio/creating-a-camera-extension-with-core-media-i-o) · [OBS virtual camera help](https://obsproject.com/kb/virtual-camera-troubleshooting) · [GhaustCam](https://apps.apple.com/us/app/ghaust-cam/id6786411384?mt=12)
-
-The running output can be checked from a second process without saving video. With the installed app publishing frames and macOS camera access granted to the process running the check, run:
-
-```sh
-"/Applications/Eye Contact.app/Contents/MacOS/EyeContact" --check-virtual-camera
-```
-
-## Offline replay
-
-Use a directory containing 1280 × 720 sRGB PNG frames, named in the intended playback order. The command writes the corrected PNGs and emits one JSON record per frame. With all frontend assets available, replace `--optimized-sequence` with `--native-sequence` to run the reference reconstruction offline on the same input.
-
-```sh
-"dist-models/Eye Contact.app/Contents/MacOS/EyeContact" \
-  --optimized-sequence /path/to/png-frames /path/to/output-frames
-```
-
-To compare the three paths, compile the benchmark and use the same sequence for each run. The benchmark warms the pipeline, then emits per-frame wall time, process CPU time, and correction status. It excludes camera capture, file encoding, and conferencing software.
-
-```sh
-mkdir -p .build
-xcrun swiftc -O -swift-version 5 -target arm64-apple-macos14.0 \
-  $(find macapp/Sources -name '*.swift' ! -name main.swift) \
-  scripts/benchmark_flows.swift -o .build/benchmark-flows
-for mode in vision nvidia optimized optimized nvidia vision; do
-  .build/benchmark-flows /path/to/png-frames \
-    "dist-models/Eye Contact.app/Contents/Resources" "$mode"
-done
-```
-
-In a 52-frame 720p replay on an M5 Mac, the optimized pipeline corrected all 44 unobstructed frames and left eight deliberately occluded frames untouched. Against the Windows Broadcast 2.3.0 output, mean eye-region RGB error fell from 2.50 to 1.18 intensity levels on stationary frames and from 2.39 to 1.55 during synthetic fast motion, compared with the Vision-based path. In a six-run serial replay comparison on the same machine with v0.3.0, median processing time was 34.6 ms per frame with the optimized path, 36.2 ms with the experimental NVIDIA path, and 41.5 ms with the Vision-based path. This benchmark excludes live scheduling and conferencing latency.
+**复制运行诊断** reports timing and dropped frames without recording video. **测试虚拟摄像头** checks the output when the app is already publishing. The preview's model-free build and menu check do not exercise a physical camera, these endpoints, or live correction.
 
 ## License
 
-You may use, study, modify, and share the project for noncommercial purposes. Commercial use requires prior written permission from the copyright holder, norbertm2050. This license covers the project source and documentation. NVIDIA models and assets carry their own terms. [License](LICENSE)
+The [OpenBroadcast Noncommercial Source License](LICENSE) covers this project's source and documentation. Commercial use requires prior written permission from the copyright holder. No rights to third-party models, calibration data or assets are granted.

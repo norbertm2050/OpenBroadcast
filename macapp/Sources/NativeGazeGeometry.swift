@@ -8,6 +8,7 @@ struct NativeEyeRegion {
     let lids: [[CGPoint]]
     let relativePitch: Double
     let relativeYaw: Double
+    let relativeRoll: Double
 
     static func project(_ matrix: simd_double3x3, _ x: Double, _ y: Double) -> CGPoint {
         let p = matrix * SIMD3(x, y, 1)
@@ -102,8 +103,9 @@ struct NativeGazeGeometry {
         let projected = simd_double3x3(rows: [right, down, forward]) * headForward
         let pitch = atan2(-projected.y, hypot(projected.x, projected.z))
         let yaw = atan2(projected.x, projected.z)
+        let roll = atan2(right.y, right.x)
         return NativeEyeRegion(toPatch: toPatch, fromPatch: fromPatch, lids: lids,
-                               relativePitch: pitch, relativeYaw: yaw)
+                               relativePitch: pitch, relativeYaw: yaw, relativeRoll: roll)
     }
 
     // The system is overdetermined. Modified Gram–Schmidt avoids forming JᵀJ.

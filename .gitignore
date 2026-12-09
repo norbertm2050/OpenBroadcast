@@ -15,3 +15,21 @@ models/
 *.provisionprofile
 *.xcuserstate
 nvidia-geometry.json
+
+# Keep private local models, recordings, signing material and build products out of source previews.
+model-assets/
+evidence/
+*.mlmodel
+*.mlweights
+*.onnx
+*.npz
+*.npy
+*.bin
+*.dmg
+*.pkg
+*.mobileprovision
+*.p12
+*.p8
+*.pem
+.env
+.env.*

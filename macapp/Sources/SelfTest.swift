@@ -5,17 +5,22 @@ import CoreVideo
 import Foundation
 
 enum SelfTest {
-    static func checkVirtualCamera(endpoint requested: CameraEndpoint? = nil) throws -> String {
+    static func checkVirtualCamera(endpoint requested: CameraEndpoint? = nil, probe: FrameLatencyProbe? = nil,
+                                   isCurrent: () -> Bool = { true }) throws -> String {
+        guard isCurrent() else { throw MediaError("摄像头已切换，读回已取消。") }
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             throw MediaError("Open Eye Contact and allow camera access before checking the output.")
         }
-        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .builtInWideAngleCamera], mediaType: .video,
-                                                          position: .unspecified)
         let selected = requested ?? UserDefaults.standard.string(forKey: "OutputEndpoint")
             .flatMap(CameraEndpoint.init(rawValue:)) ?? .obs
+        if selected == .obs, CommandLine.arguments.contains("--direct-camera-readback") {
+            return try checkCMIOReadback(endpoint: selected, probe: probe, isCurrent: isCurrent)
+        }
+        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .builtInWideAngleCamera], mediaType: .video,
+                                                          position: .unspecified)
         guard let camera = CMIODevice.find(selected),
-              let device = discovery.devices.first(where: { $0.uniqueID == camera.uid || $0.localizedName == camera.name }) else {
-            throw MediaError("\(selected.rawValue) could not be opened for readback.")
+              let device = discovery.devices.first(where: { $0.uniqueID.caseInsensitiveCompare(camera.uid) == .orderedSame }) else {
+            throw MediaError("\(selected.rawValue) could not be verified by device identifier for readback.")
         }
         let session = AVCaptureSession()
         let input = try AVCaptureDeviceInput(device: device)
@@ -24,6 +29,10 @@ enum SelfTest {
             throw MediaError("Cannot open \(device.localizedName).")
         }
         let reader = CameraOutputCounter()
+        reader.probe = probe
+        reader.session = session
+        probe?.begin(selected)
+        defer { probe?.end() }
         let queue = DispatchQueue(label: "local.eyecontact.readback")
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(reader, queue: queue)
@@ -31,17 +40,109 @@ enum SelfTest {
         session.addOutput(output)
         session.startRunning()
         guard session.isRunning else { throw MediaError("Virtual camera session did not start.") }
+        defer { session.stopRunning() }
         let clock = ProcessInfo.processInfo
-        Thread.sleep(forTimeInterval: 1)
+        try waitForReadback(until: clock.systemUptime + 1, isCurrent: isCurrent)
         let start = clock.systemUptime
-        queue.sync { reader.frames = 0 }
-        Thread.sleep(forTimeInterval: 5)
-        let result = queue.sync { (reader.frames, reader.width, reader.height) }
+        queue.sync { reader.reset() }
+        try waitForReadback(until: start + 5, isCurrent: isCurrent)
+        let result = queue.sync { (reader.frames, reader.width, reader.height, reader.sinkMs, reader.totalMs) }
         let duration = clock.systemUptime - start
-        session.stopRunning()
-        guard result.0 > 0 else { throw MediaError("Virtual camera returned no frames.") }
-        return String(format: "%@ received %d frames at %dx%d in %.2f s (%.1f fps).",
-                      selected.rawValue, result.0, result.1, result.2, duration, Double(result.0) / duration)
+        return try readbackSummary(endpoint: selected, result: result, seconds: duration, matchedProbe: probe != nil)
+    }
+
+    private static func waitForReadback(until deadline: TimeInterval, isCurrent: () -> Bool) throws {
+        while true {
+            guard isCurrent() else { throw MediaError("摄像头已切换，读回已取消。") }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return }
+            Thread.sleep(forTimeInterval: min(remaining, 0.05))
+        }
+    }
+
+    // Optional diagnostic for the known host-clock OBS CMIO source. Bypasses
+    // AVFoundation timestamp conversion without keeping or inspecting pixels.
+    private static func checkCMIOReadback(endpoint: CameraEndpoint, probe: FrameLatencyProbe?,
+                                          isCurrent: () -> Bool) throws -> String {
+        guard let device = CMIODevice.find(endpoint),
+              let source = device.streams.first(where: { $0.direction == 1 }) else {
+            throw MediaError("OBS Virtual Camera source is unavailable.")
+        }
+        var readQueue: Unmanaged<CMSimpleQueue>?
+        let status = CMIOStreamCopyBufferQueue(source.id, { _, _, _ in }, nil, &readQueue)
+        guard status == noErr, let queue = readQueue?.takeRetainedValue() else {
+            throw MediaError("Cannot read the OBS Virtual Camera queue (\(status)).")
+        }
+        probe?.begin(endpoint)
+        defer { probe?.end() }
+        let startStatus = CMIODeviceStartStream(device.id, source.id)
+        guard startStatus == noErr else { throw MediaError("Could not start OBS source (\(startStatus)).") }
+        defer {
+            CMIODeviceStopStream(device.id, source.id)
+            for _ in 0..<Int(CMSimpleQueueGetCapacity(queue)) {
+                guard let raw = CMSimpleQueueDequeue(queue) else { break }
+                Unmanaged<CMSampleBuffer>.fromOpaque(raw).release()
+            }
+        }
+        let clock = ProcessInfo.processInfo
+        let reader = CameraOutputCounter()
+        reader.probe = probe
+        let start = clock.systemUptime + 1
+        let end = start + 5
+        while clock.systemUptime < end {
+            guard isCurrent() else { throw MediaError("摄像头已切换，读回已取消。") }
+            autoreleasepool {
+                // Never let a continually filled endpoint starve our deadline.
+                for _ in 0..<16 {
+                    guard let raw = CMSimpleQueueDequeue(queue) else { break }
+                    let sample = Unmanaged<CMSampleBuffer>.fromOpaque(raw).takeRetainedValue()
+                    let now = clock.systemUptime
+                    if now >= start, now < end { reader.observe(sample, hostClock: true, now: now) }
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        let result = (reader.frames, reader.width, reader.height, reader.sinkMs, reader.totalMs)
+        return try readbackSummary(endpoint: endpoint, result: result, seconds: end - start, matchedProbe: probe != nil)
+            + " 路径：直接 CMIO 读回（计入读队列的轮询等待）。"
+    }
+
+    private static func readbackSummary(endpoint: CameraEndpoint,
+                                        result: (Int, Int, Int, [Double], [Double]),
+                                        seconds: Double, matchedProbe: Bool) throws -> String {
+        guard result.0 > 0, seconds > 0 else { throw MediaError("Virtual camera returned no frames.") }
+        let rate = String(format: "%@ received %d frames at %dx%d in %.2f s (%.1f fps).",
+                      endpoint.rawValue, result.0, result.1, result.2, seconds, Double(result.0) / seconds)
+        guard matchedProbe else { return rate }
+        let matched = result.3.count
+        guard matched >= 10, matched * 5 >= result.0 * 4 else {
+            return rate + " 投递时戳匹配 \(matched)/\(result.0)，不足以估算本地延迟。"
+        }
+        func summary(_ values: [Double]) -> String {
+            guard values.count >= 10, values.count * 5 >= result.0 * 4,
+                  let mid = latencyQuantile(values, percentile: 50),
+                  let tail = latencyQuantile(values, percentile: 95) else { return "—" }
+            return String(format: "%.1f / %.1f ms", mid, tail)
+        }
+        return rate + " 时戳匹配 \(matched)/\(result.0)；P50/P95 投递→读回 \(summary(result.3))，采集时戳→读回 \(summary(result.4))（非会议显示延迟）。"
+    }
+
+    static func compareSinkDepths(endpoint: CameraEndpoint, capture: CaptureController,
+                                  isCurrent: () -> Bool = { true }, report: (String) -> Void) throws -> String {
+        guard endpoint == .obs else { throw MediaError("OBS output required for queue comparison.") }
+        guard isCurrent() else { throw MediaError("摄像头已切换，读回已取消。") }
+        let token = try capture.testWriterToken(endpoint: endpoint)
+        defer { try? capture.setTestQueueDepth(single: CommandLine.arguments.contains("--one-slot-output"),
+                                                endpoint: endpoint, token: token) }
+        var summaries = [String]()
+        for (pass, single) in [false, true, true, false].enumerated() {
+            guard isCurrent() else { throw MediaError("摄像头已切换，读回已取消。") }
+            try capture.setTestQueueDepth(single: single, endpoint: endpoint, token: token)
+            let result = try checkVirtualCamera(endpoint: endpoint, probe: capture.latencyProbe, isCurrent: isCurrent)
+            let line = "队列对照 \(pass+1)/4 · 上限 \(single ? 1 : 2) 张：" + result
+            summaries.append(line); report(line)
+        }
+        return summaries.joined(separator: "\n")
     }
 
     static func optimizedSequence(arguments: [String], resources: URL) throws {
@@ -299,12 +400,28 @@ enum SelfTest {
 
 private final class CameraOutputCounter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var frames = 0
+    weak var session: AVCaptureSession?
+    var probe: FrameLatencyProbe?
+    var sinkMs = [Double]()
+    var totalMs = [Double]()
+    func reset() { frames = 0; sinkMs.removeAll(keepingCapacity: true); totalMs.removeAll(keepingCapacity: true) }
     private(set) var width = 0
     private(set) var height = 0
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        observe(sampleBuffer, hostClock: false, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func observe(_ sampleBuffer: CMSampleBuffer, hostClock: Bool, now: TimeInterval) {
         guard let image = sampleBuffer.imageBuffer else { return }
+        let sourcePTS = sampleBuffer.presentationTimeStamp
+        let pts = hostClock ? sourcePTS : captureHostPTS(sourcePTS, clock: session?.synchronizationClock)
+        if let probe, let pts, pts.isNumeric, sinkMs.count < 600,
+           let stamp = probe.take(pts: pts.seconds), now >= stamp.offered {
+            sinkMs.append((now - stamp.offered) * 1000)
+            if let captured = stamp.captured, now >= captured { totalMs.append((now - captured) * 1000) }
+        }
         frames += 1
         width = CVPixelBufferGetWidth(image)
         height = CVPixelBufferGetHeight(image)

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import OSLog
 import SystemExtensions
 
 final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemExtensionRequestDelegate {
@@ -15,11 +16,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
     private var deviceID: String?
     private var endpoint: CameraEndpoint = .obs
     private var enabled = false
-    private var correctionFlow: CorrectionFlow = .optimized
-    private var availableFlows = [CorrectionFlow.optimized]
+    private var modelAssets: URL?
+    private var statistics: CameraStatistics?
+    private var readback: String?
     private var correctionOptions = CorrectionOptions()
+    private var framing: Framing = .original
     private var nativeExtension = false
     private var extensionRequest: OSSystemExtensionRequest?
+    private var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bundle = Bundle.main
@@ -30,43 +36,37 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         deviceID = preferences.string(forKey: "CameraID")
         endpoint = preferences.string(forKey: "OutputEndpoint").flatMap(CameraEndpoint.init(rawValue:))
             ?? (CMIODevice.find(.eyeContact) == nil ? .obs : .eyeContact)
+        if let choice = CommandLine.arguments.drop(while: { $0 != "--camera-output" }).dropFirst().first,
+           let requested = CameraEndpoint(rawValue: choice) {
+            endpoint = requested
+        }
         correctionOptions.strength = preferences.string(forKey: "CorrectionStrength")
             .flatMap(CorrectionStrength.init(rawValue:)) ?? .standard
         correctionOptions.range = preferences.string(forKey: "CorrectionRange")
             .flatMap(CorrectionRange.init(rawValue:)) ?? .standard
         correctionOptions.protectOcclusion = preferences.object(forKey: "ProtectOcclusion") as? Bool ?? true
-        correctionFlow = preferences.string(forKey: "CorrectionFlow").flatMap(CorrectionFlow.init(rawValue:)) ?? .optimized
-        if let resources = bundle.resourceURL, NativeGazeFrontend.isAvailable(in: resources) {
-            availableFlows.append(.nvidia)
-        }
-        if availableFlows.contains(.nvidia), CommandLine.arguments.contains("--native-flow") {
-            correctionFlow = .nvidia
-            preferences.set(correctionFlow.rawValue, forKey: "CorrectionFlow")
-        } else if CommandLine.arguments.contains("--optimized-flow") {
-            correctionFlow = .optimized
-            preferences.set(correctionFlow.rawValue, forKey: "CorrectionFlow")
-        }
-        if !availableFlows.contains(correctionFlow) { correctionFlow = .optimized }
+        framing = preferences.string(forKey: "Framing").flatMap(Framing.init(rawValue:)) ?? .original
+        modelAssets = [bundle.resourceURL, preferences.url(forKey: "ModelAssets")].compactMap { $0 }
+            .first(where: EyeContactModel.isAvailable(in:))
         capture = CaptureController(resources: bundle.resourceURL!) { [weak self] event in self?.accept(event) }
         capture.setCorrectionOptions(correctionOptions)
-        capture.setCorrectionFlow(correctionFlow)
+        capture.setFraming(framing)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         menu.delegate = self
         statusItem.menu = menu
         refreshIcon()
         rebuildMenu()
         if CommandLine.arguments.contains("--menu-smoke-test") {
-            precondition(menu.items.first?.action == #selector(toggleEffect))
-            precondition(menu.items.first?.state == .off)
-            let actions = menu.items.filter { $0.submenu == nil }.compactMap(\.action)
-            precondition(actions == [#selector(toggleEffect), #selector(quitApp)])
-            let modes = menu.item(withTitle: "处理流程")?.submenu?.items ?? []
-            precondition(modes.count == availableFlows.count)
-            precondition(modes.first(where: { $0.state == .on })?.representedObject as? String == correctionFlow.rawValue)
-            precondition((menu.item(withTitle: "校正设置") != nil) == (correctionFlow == .optimized))
+            precondition(menu.items.first?.title == "Eye Contact \(version)")
+            precondition(menu.item(withTitle: "视线校正")?.state == .off)
+            precondition(menu.item(withTitle: "处理流程") == nil)
+            precondition(menu.item(withTitle: "校正设置") != nil)
+            precondition(menu.item(withTitle: "复制运行诊断")?.action == #selector(copyDiagnostics))
+            precondition(["eye", "eye.fill", "eye.slash"].allSatisfy {
+                NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil
+            })
             print("Status item and menu initialized.")
-            print("The only primary control is 视线校正, initially off.")
-            print("Available correction flows: \(availableFlows.map(\.rawValue).joined(separator: ", ")).")
+            print("Eye Contact \(version) · optimized pipeline · local gaze models \(modelAssets == nil ? "missing" : "available").")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { NSApp.terminate(nil) }
         } else if CommandLine.arguments.contains("--enable-correction") {
             toggleEffect()
@@ -86,23 +86,18 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         let cameras = CaptureController.cameras()
         if !cameras.contains(where: { $0.uniqueID == deviceID }) { deviceID = cameras.first?.uniqueID }
         menu.removeAllItems()
+        menu.addItem(item("Eye Contact \(version)"))
+        menu.addItem(.separator())
         let effect = item("视线校正", #selector(toggleEffect))
         effect.state = enabled ? .on : .off
         menu.addItem(effect)
         let summary = item(phase)
-        summary.toolTip = phase
+        summary.toolTip = statistics?.summary ?? phase
         menu.addItem(summary)
-        menu.addItem(.separator())
-
-        let flow = item("处理流程")
-        let flowMenu = NSMenu()
-        for choice in availableFlows {
-            let row = item(choice.title, #selector(selectFlow(_:)), value: choice.rawValue)
-            row.state = correctionFlow == choice ? .on : .off
-            flowMenu.addItem(row)
+        if modelAssets == nil {
+            menu.addItem(item("添加本地模型…", #selector(selectModels)))
         }
-        flow.submenu = flowMenu
-        menu.addItem(flow)
+        menu.addItem(.separator())
 
         let correction = item("校正设置")
         let correctionMenu = NSMenu()
@@ -137,7 +132,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         protection.toolTip = "眼区纹理不足时暂停校正"
         correctionMenu.addItem(protection)
         correction.submenu = correctionMenu
-        if correctionFlow == .optimized { menu.addItem(correction) }
+        menu.addItem(correction)
 
         let settings = item("设备设置")
         let settingsMenu = NSMenu()
@@ -154,12 +149,23 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         cameraItem.submenu = cameraMenu
         settingsMenu.addItem(cameraItem)
 
+        let framingItem = item("居中裁切")
+        let framingMenu = NSMenu()
+        for choice in Framing.allCases {
+            let row = item(choice.title, #selector(selectFraming(_:)), value: choice.rawValue)
+            row.state = choice == framing ? .on : .off
+            framingMenu.addItem(row)
+        }
+        framingItem.submenu = framingMenu
+        settingsMenu.addItem(framingItem)
+
         let outputItem = item("虚拟摄像头")
         let outputs = NSMenu()
         for choice in CameraEndpoint.allCases {
-            let available = CMIODevice.find(choice) != nil
-            let row = item(available ? choice.rawValue : "\(choice.rawValue)（未启用）",
-                           available ? #selector(selectOutput(_:)) : nil, value: choice.rawValue)
+            let camera = CMIODevice.find(choice)
+            let available = camera != nil
+            let row = item(camera?.name ?? "\(choice.rawValue)（未启用）",
+                           camera != nil ? #selector(selectOutput(_:)) : nil, value: choice.rawValue)
             row.state = endpoint == choice && available ? .on : .off
             outputs.addItem(row)
         }
@@ -172,22 +178,34 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         settingsMenu.addItem(outputItem)
         if outputState == .starting || outputState == .running {
             settingsMenu.addItem(.separator())
+            settingsMenu.addItem(item("重新启动摄像头", #selector(restartCamera)))
             settingsMenu.addItem(item("停止摄像头", #selector(stopCamera)))
+        } else if outputState == .idle {
+            settingsMenu.addItem(item("启动原画面", #selector(startPassthrough)))
         }
         menu.addItem(settings)
         menu.addItem(.separator())
+        menu.addItem(item("复制运行诊断", #selector(copyDiagnostics)))
+        if outputState == .running {
+            menu.addItem(item("测试虚拟摄像头", #selector(testVirtualCamera)))
+            if let readback { menu.addItem(item(readback)) }
+        }
         let quit = item("退出 Eye Contact", #selector(quitApp))
         quit.keyEquivalent = "q"
         menu.addItem(quit)
     }
 
     private func refreshIcon() {
-        let symbol = outputState == .running ? (enabled ? "eye.fill" : "video.fill") : "eye"
+        let symbol = outputState == .running ? (enabled ? "eye.fill" : "eye.slash") : "eye"
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Eye Contact")
-        statusItem.button?.toolTip = "Eye Contact · \(correctionFlow.title) · \(phase)"
+        statusItem.button?.toolTip = "Eye Contact \(version) · \(phase)"
     }
 
     @objc private func toggleEffect() {
+        guard modelAssets != nil else {
+            selectModels()
+            return
+        }
         switch outputState {
         case .idle:
             enabled = true
@@ -204,6 +222,67 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         }
     }
 
+    @objc private func startPassthrough() {
+        guard outputState == .idle else { return }
+        enabled = false
+        start()
+    }
+
+    @objc private func restartCamera() { restartIfNeeded() }
+
+    @objc private func copyDiagnostics() {
+        let text = "Eye Contact \(version) · \(endpoint.rawValue)\n\(phase)"
+            + (statistics.map { "\n\($0.summary)" } ?? "")
+            + (readback.map { "\n\($0)" } ?? "")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    @objc private func testVirtualCamera() {
+        guard !testingOutput else { return }
+        testingOutput = true
+        let selected = endpoint
+        readback = "正在测试虚拟摄像头…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result: String
+            do { result = try SelfTest.checkVirtualCamera(endpoint: selected) }
+            catch { result = "虚拟摄像头读回失败 · \(error.localizedDescription)" }
+            Logger(subsystem: "local.nveye2mac.EyeContact", category: "Camera")
+                .notice("\(result, privacy: .public)")
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.testingOutput = false
+                guard self.endpoint == selected, self.outputState == .running else { return }
+                self.readback = result
+            }
+        }
+    }
+
+    private var testingOutput = false
+
+    @objc private func selectModels() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地 Core ML 模型文件夹"
+        panel.message = "文件夹应包含 encoder 和 decoder。原版人脸前端可放在 frontend 子目录。"
+        panel.prompt = "选取"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            guard let self, response == .OK, let folder = panel.url else { return }
+            guard EyeContactModel.isAvailable(in: folder) else {
+                self.phase = "所选目录缺少 encoder 或 decoder Core ML 模型"
+                self.refreshIcon()
+                return
+            }
+            self.preferences.set(folder, forKey: "ModelAssets")
+            self.modelAssets = folder
+            self.enabled = true
+            if self.outputState == .idle { self.start() }
+            else { self.restartIfNeeded() }
+        }
+    }
+
     @objc private func stopCamera() {
         enabled = false
         stop(restarting: false)
@@ -213,6 +292,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         restart = restarting
         permissionAttempt += 1
         outputState = .stopping
+        statistics = nil
+        readback = nil
         phase = restarting ? "正在切换摄像头…" : "正在停止…"
         capture.stop()
         refreshIcon()
@@ -224,7 +305,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
             endpoint = available
         }
         guard CMIODevice.find(endpoint) != nil else {
-            accept(.failed("请先启用 OBS Virtual Camera 或本应用的摄像头扩展"))
+            accept(.failed("请先启用 Eye Contact、OBS 或 GhaustCam 的摄像头扩展"))
             return
         }
         outputState = .starting
@@ -241,7 +322,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
                     return
                 }
                 self.capture.setCorrectionEnabled(self.enabled)
-                self.capture.start(deviceID: deviceID, endpoint: choice)
+                self.capture.start(deviceID: deviceID, endpoint: choice, modelAssets: self.modelAssets)
             }
         }
     }
@@ -253,21 +334,18 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
         restartIfNeeded()
     }
 
-    @objc private func selectFlow(_ item: NSMenuItem) {
-        guard let value = item.representedObject as? String, let choice = CorrectionFlow(rawValue: value),
-              choice != correctionFlow else { return }
-        correctionFlow = choice
-        preferences.set(value, forKey: "CorrectionFlow")
-        capture.setCorrectionFlow(choice)
-        if enabled && outputState == .running { phase = "等待可校正眼区" }
-        refreshIcon()
-    }
-
     @objc private func selectStrength(_ item: NSMenuItem) {
         guard let value = item.representedObject as? String, let choice = CorrectionStrength(rawValue: value) else { return }
         correctionOptions.strength = choice
         preferences.set(value, forKey: "CorrectionStrength")
         capture.setCorrectionOptions(correctionOptions)
+    }
+
+    @objc private func selectFraming(_ item: NSMenuItem) {
+        guard let value = item.representedObject as? String, let choice = Framing(rawValue: value) else { return }
+        framing = choice
+        preferences.set(value, forKey: "Framing")
+        capture.setFraming(choice)
     }
 
     @objc private func selectRange(_ item: NSMenuItem) {
@@ -304,10 +382,17 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
             guard outputState == .starting else { return }
             outputState = .running
             phase = enabled ? "等待可校正眼区" : "校正已关 · 输出原画面"
-        case let .statistics(fps, corrected):
+            if CommandLine.arguments.contains("--check-live-output") { testVirtualCamera() }
+        case .recovering:
+            guard outputState == .running || outputState == .starting else { return }
+            outputState = .starting
+            statistics = nil
+            phase = "正在重新连接摄像头…"
+        case let .statistics(stats):
             guard outputState == .running else { return }
-            let state = enabled ? (corrected ? "正在校正" : "等待可校正眼区") : "校正已关 · 输出原画面"
-            phase = "\(state) · \(Int(fps.rounded())) fps"
+            statistics = stats
+            let state = enabled ? (stats.corrected ? "正在校正" : "等待可校正眼区") : "输出原画面"
+            phase = "\(state) · \(Int(stats.outputFPS.rounded())) fps"
         case .stopped:
             outputState = .idle
             phase = "摄像头未启动"
@@ -320,6 +405,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate, OSSystemEx
             outputState = .idle
             enabled = false
             restart = false
+            statistics = nil
             phase = message
         }
         refreshIcon()

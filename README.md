@@ -1,8 +1,14 @@
 # OpenBroadcast for Apple Silicon
 
+[Download Eye Contact for macOS](https://github.com/norbertm2050/OpenBroadcast/releases/latest/download/OpenBroadcast-macOS-arm64.zip)
+
 OpenBroadcast is a macOS menu-bar app for offline eye contact correction in video calls. It sends 720p video to an OBS virtual camera or a separately signed Core Media I/O camera extension. In a model-equipped build, correction uses the NVIDIA Broadcast Eye Contact encoder and decoder.
 
-The Mac pipeline can use the matching NVIDIA face detector, 126-point face landmarks, and 3D perspective normalization. It tracks the face on each frame, runs face detection when it needs to find a face again, and uses Metal-backed Core Image to warp and blend the result. The menu offers correction strength, correction range, and occlusion protection. A build with only the gaze model pair uses Apple Vision for eye localization.
+The Mac pipeline can use the matching NVIDIA face detector, 126-point face landmarks, and 3D perspective normalization. Tracking can locate the next frame while the current frame is being corrected. The app replaces older waiting frames, uses Metal-backed Core Image to warp and blend, and reopens capture once if the input stalls. The menu offers correction strength, range, occlusion protection and centered zoom. A build with only the gaze model pair uses Apple Vision for eye localization.
+
+## Install
+
+Unzip the download and move **Eye Contact.app** to Applications. The public zip contains an ad-hoc-signed app. macOS may require opening the app once and then approving it in **System Settings → Privacy & Security**. The app includes passthrough. To enable correction, use **添加本地模型…** from its menu to select a folder containing compatible models you are authorized to use. The next section lists the expected files. [Apple's app launch guidance](https://support.apple.com/en-us/102445)
 
 ## Build
 
@@ -13,7 +19,7 @@ sh macapp/build.sh dist-local
 "dist-local/Eye Contact.app/Contents/MacOS/EyeContact" --menu-smoke-test
 ```
 
-The repository contains the application source and build tools. To enable correction, supply compatible Core ML assets you are authorized to use. A source-only build opens the menu and reports the missing model when you enable correction.
+The repository contains the application source and build tools. The downloadable app and source checkout contain no NVIDIA models or calibration data. Supply the following files at runtime or include them in a local build.
 
 ```text
 model-assets/
@@ -24,7 +30,7 @@ model-assets/
   frontend/nvidia-geometry.json
 ```
 
-The two gaze packages are required. The three frontend files together enable NVIDIA-based perspective normalization and the experimental NVIDIA comparison mode. The application expects the tensor bindings in [EyeContactModel.swift](macapp/Sources/EyeContactModel.swift) and [NativeGazeFrontend.swift](macapp/Sources/NativeGazeFrontend.swift). The geometry schema is in [NativeGazeGeometry.swift](macapp/Sources/NativeGazeGeometry.swift).
+The two gaze packages are required for correction. The three frontend files together enable NVIDIA-based perspective normalization. The application expects the tensor bindings in [EyeContactModel.swift](macapp/Sources/EyeContactModel.swift) and [NativeGazeFrontend.swift](macapp/Sources/NativeGazeFrontend.swift). The geometry schema is in [NativeGazeGeometry.swift](macapp/Sources/NativeGazeGeometry.swift).
 
 ```sh
 EYECONTACT_MODELS_DIR=/path/to/model-assets sh macapp/build.sh dist-models
@@ -32,11 +38,13 @@ EYECONTACT_MODELS_DIR=/path/to/model-assets sh macapp/build.sh dist-models
 
 ## Use
 
-1. Install OBS Studio and start its virtual camera once to activate the extension. Then stop the virtual camera in OBS.
-2. Move the model-equipped `Eye Contact.app` to Applications. Open it from the menu bar and enable **视线校正**. Grant camera access when macOS asks.
-3. Select **OBS Virtual Camera** in your video conferencing app. The menu under **校正设置** includes strength, range, and occlusion protection.
+1. Activate an available camera extension. Choose **OBS Virtual Camera** or **GhaustCam** in Eye Contact under **设备设置 → 虚拟摄像头** and in the video conferencing app.
+2. Use **视线校正** to start correction or **设备设置 → 启动原画面** to test passthrough. Grant camera access when macOS asks.
+3. Use **校正设置** to adjust correction. Use **设备设置 → 居中裁切** to change framing. **复制运行诊断** copies rates, drops, and processing timing without recording video. **测试虚拟摄像头** reads the camera output for five seconds and reports the sample rate when you next open the menu.
 
-The application also includes source for its own virtual camera. A build with the extension requires Apple Developer ID signing, provisioning, and a shared App Group. The build script lists the necessary environment variables. [Apple's camera extension guide](https://developer.apple.com/documentation/coremediaio/creating-a-camera-extension-with-core-media-i-o) · [OBS virtual camera help](https://obsproject.com/kb/virtual-camera-troubleshooting)
+For OBS, activate its camera once from OBS Studio, stop the output in OBS, and quit OBS. For GhaustCam, install it from the Mac App Store, enable its camera extension, and leave its own video producer stopped. Eye Contact writes directly to the chosen extension. GhaustCam expects 1080p output. Eye Contact performs that scaling only at output.
+
+The application also includes source for its own virtual camera. A build with this extension requires Apple Developer ID signing, provisioning, and a shared App Group. The build script lists the necessary environment variables. [Apple's camera extension guide](https://developer.apple.com/documentation/coremediaio/creating-a-camera-extension-with-core-media-i-o) · [OBS virtual camera help](https://obsproject.com/kb/virtual-camera-troubleshooting) · [GhaustCam](https://apps.apple.com/us/app/ghaust-cam/id6786411384?mt=12)
 
 The running output can be checked from a second process without saving video. With the installed app publishing frames and macOS camera access granted to the process running the check, run:
 
@@ -46,7 +54,7 @@ The running output can be checked from a second process without saving video. Wi
 
 ## Offline replay
 
-Use a directory containing 1280 × 720 sRGB PNG frames, named in the intended playback order. The command writes the corrected PNGs and emits one JSON record per frame. With all frontend assets available, replace `--optimized-sequence` with `--native-sequence` to run the experimental reconstruction on the same input.
+Use a directory containing 1280 × 720 sRGB PNG frames, named in the intended playback order. The command writes the corrected PNGs and emits one JSON record per frame. With all frontend assets available, replace `--optimized-sequence` with `--native-sequence` to run the reference reconstruction offline on the same input.
 
 ```sh
 "dist-models/Eye Contact.app/Contents/MacOS/EyeContact" \
@@ -66,7 +74,7 @@ for mode in vision nvidia optimized optimized nvidia vision; do
 done
 ```
 
-In a 52-frame 720p replay on an M5 Mac, the optimized pipeline corrected all 44 unobstructed frames and left eight deliberately occluded frames untouched. Against the Windows Broadcast 2.3.0 output, mean eye-region RGB error fell from 2.50 to 1.18 intensity levels on stationary frames and from 2.39 to 1.55 during synthetic fast motion, compared with the Vision-based path. In one six-run comparison on the same machine, median processing time was 34.6 ms per frame with the optimized path, 36.2 ms with the experimental NVIDIA path, and 41.5 ms with the Vision-based path. These timings cover processing through rendering. Camera capture, conferencing latency, and whole-system power were outside this benchmark.
+In a 52-frame 720p replay on an M5 Mac, the optimized pipeline corrected all 44 unobstructed frames and left eight deliberately occluded frames untouched. Against the Windows Broadcast 2.3.0 output, mean eye-region RGB error fell from 2.50 to 1.18 intensity levels on stationary frames and from 2.39 to 1.55 during synthetic fast motion, compared with the Vision-based path. In a six-run serial replay comparison on the same machine with v0.3.0, median processing time was 34.6 ms per frame with the optimized path, 36.2 ms with the experimental NVIDIA path, and 41.5 ms with the Vision-based path. This benchmark excludes live scheduling and conferencing latency.
 
 ## License
 

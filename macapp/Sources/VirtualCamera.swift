@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreMedia
 import CoreMediaIO
 import CoreVideo
@@ -6,12 +7,18 @@ import Foundation
 enum CameraEndpoint: String, CaseIterable {
     case eyeContact = "Eye Contact Camera"
     case obs = "OBS Virtual Camera"
+    case ghaust = "GhaustCam"
 
-    var deviceID: String {
+    var deviceID: String? {
         switch self {
         case .eyeContact: return "E67C5CD3-A24C-4754-AF6C-6F72DD357620"
         case .obs: return "7626645E-4425-469E-9D8B-97E0FA59AC75"
+        case .ghaust: return nil
         }
+    }
+
+    var outputSize: CGSize {
+        self == .ghaust ? CGSize(width: 1920, height: 1080) : CGSize(width: 1280, height: 720)
     }
 }
 
@@ -115,7 +122,17 @@ struct CMIODevice {
     }
 
     static func find(_ endpoint: CameraEndpoint) -> CMIODevice? {
-        devices().first { $0.uid.caseInsensitiveCompare(endpoint.deviceID) == .orderedSame }
+        if endpoint == .ghaust {
+            return devices().first { device in
+                // GhaustCam uses a new device UUID after renaming. Its device
+                // name property stays available on the new device.
+                var nameProperty = address(0x67636E6D) // 'gcnm'
+                return CMIOObjectHasProperty(device.id, &nameProperty)
+                    && device.streams.contains { $0.direction == 0 }
+            }
+        }
+        guard let id = endpoint.deviceID else { return nil }
+        return devices().first { $0.uid.caseInsensitiveCompare(id) == .orderedSame }
     }
 }
 
@@ -149,9 +166,13 @@ final class VirtualCameraWriter {
         started = true
     }
 
+    var canAcceptFrame: Bool {
+        queue.map { CMSimpleQueueGetCount($0) < (endpoint == .ghaust ? 1 : 2) } ?? false
+    }
+
     @discardableResult
     func send(_ image: CVPixelBuffer) throws -> Bool {
-        guard let queue, CMSimpleQueueGetCount(queue) < 2 else { return false }
+        guard let queue, canAcceptFrame else { return false }
         let sample = try makeSample(image)
         let retained = Unmanaged.passRetained(sample)
         let status = CMSimpleQueueEnqueue(queue, element: retained.toOpaque())

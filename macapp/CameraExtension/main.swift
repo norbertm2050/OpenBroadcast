@@ -86,7 +86,7 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
                                                validFrameDurations: nil)
         super.init()
         device = CMIOExtensionDevice(localizedName: CameraEndpoint.eyeContact.rawValue,
-                                     deviceID: UUID(uuidString: CameraEndpoint.eyeContact.deviceID)!,
+                                     deviceID: UUID(uuidString: CameraEndpoint.eyeContact.deviceID!)!,
                                      legacyDeviceID: nil, source: self)
         source = CameraTrack(camera: self, name: "Eye Contact Output",
                              id: UUID(uuidString: "D88E83DC-B134-4423-B8FC-9D7CC680D35F")!, sink: false, format: format)

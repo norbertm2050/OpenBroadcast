@@ -24,23 +24,26 @@ archive="$scratch/$archive_name"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 cp "$project/macapp/Support/Info.plist" "$contents/Info.plist"
+if [ -f "$project/LICENSE" ]; then cp "$project/LICENSE" "$contents/Resources/"; fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle" "$contents/Info.plist"
 xcrun swiftc -O -swift-version 5 -target "$target" "$project"/macapp/Sources/*.swift \
     -o "$contents/MacOS/EyeContact"
 
-assets=${EYECONTACT_MODELS_DIR:-"$project/models"}
-for name in encoder decoder frontend/face-detector frontend/landmarks-126; do
-    package="$assets/$name.mlpackage"
-    name=${name##*/}
-    if [ ! -d "$package" ]; then continue; fi
-    dest="$contents/Resources/$name.mlpackage"
-    # Copy model entries explicitly to omit Finder metadata from the signed package.
-    mkdir -p "$dest"
-    cp "$package/Manifest.json" "$dest/"
-    /usr/bin/ditto --norsrc --noextattr "$package/Data" "$dest/Data"
-done
-if [ -f "$assets/frontend/nvidia-geometry.json" ]; then
-    cp "$assets/frontend/nvidia-geometry.json" "$contents/Resources/nvidia-geometry.json"
+if [ "${EYECONTACT_INCLUDE_MODELS:-1}" = "1" ]; then
+    assets=${EYECONTACT_MODELS_DIR:-"$project/models"}
+    for name in encoder decoder frontend/face-detector frontend/landmarks-126; do
+        package="$assets/$name.mlpackage"
+        name=${name##*/}
+        if [ ! -d "$package" ]; then continue; fi
+        dest="$contents/Resources/$name.mlpackage"
+        # Copy model entries explicitly to omit Finder metadata from the signed package.
+        mkdir -p "$dest"
+        cp "$package/Manifest.json" "$dest/"
+        /usr/bin/ditto --norsrc --noextattr "$package/Data" "$dest/Data"
+    done
+    if [ -f "$assets/frontend/nvidia-geometry.json" ]; then
+        cp "$assets/frontend/nvidia-geometry.json" "$contents/Resources/nvidia-geometry.json"
+    fi
 fi
 
 icons="$scratch/EyeContact.iconset"

@@ -64,6 +64,7 @@ final class NativeGazeFrontend {
     private var framesUntilDetection = 0
 
     init(resources: URL) throws {
+        let resources = Self.frontendDirectory(in: resources)
         geometry = try NativeGazeGeometry(resources: resources)
         detector = try Self.loadModel("face-detector", resources: resources, units: .all)
         landmarkModel = try Self.loadModel("landmarks-126", resources: resources, units: .cpuOnly)
@@ -72,6 +73,7 @@ final class NativeGazeFrontend {
     }
 
     static func isAvailable(in resources: URL) -> Bool {
+        let resources = frontendDirectory(in: resources)
         let files = FileManager.default
         return files.fileExists(atPath: resources.appendingPathComponent("nvidia-geometry.json").path)
             && ["face-detector", "landmarks-126"].allSatisfy { name in
@@ -79,6 +81,12 @@ final class NativeGazeFrontend {
                     files.fileExists(atPath: resources.appendingPathComponent("\(name).\(ext)").path)
                 }
             }
+    }
+
+    private static func frontendDirectory(in resources: URL) -> URL {
+        let nested = resources.appendingPathComponent("frontend", isDirectory: true)
+        if FileManager.default.fileExists(atPath: nested.path) { return nested }
+        return resources
     }
 
     private static func loadModel(_ name: String, resources: URL, units: MLComputeUnits) throws -> MLModel {

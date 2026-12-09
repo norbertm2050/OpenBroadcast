@@ -40,6 +40,14 @@ final class EyeContactModel {
     private let input: MLMultiArray
     private let gaze: MLMultiArray
 
+    static func isAvailable(in resources: URL) -> Bool {
+        ["encoder", "decoder"].allSatisfy { name in
+            ["mlpackage", "mlmodelc"].contains { ext in
+                FileManager.default.fileExists(atPath: resources.appendingPathComponent("\(name).\(ext)").path)
+            }
+        }
+    }
+
     init(resources: URL) throws {
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .all

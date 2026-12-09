@@ -3,7 +3,7 @@ import Foundation
 
 if CommandLine.arguments.dropFirst().first == "--check-virtual-camera" {
     do {
-        try SelfTest.checkVirtualCamera()
+        print(try SelfTest.checkVirtualCamera())
         exit(EXIT_SUCCESS)
     } catch {
         FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))

@@ -5,17 +5,16 @@ import CoreVideo
 import Foundation
 
 enum SelfTest {
-    static func checkVirtualCamera() throws {
+    static func checkVirtualCamera(endpoint requested: CameraEndpoint? = nil) throws -> String {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             throw MediaError("Open Eye Contact and allow camera access before checking the output.")
         }
-        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .video,
+        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .builtInWideAngleCamera], mediaType: .video,
                                                           position: .unspecified)
-        let endpoints = discovery.devices.filter { device in
-            CameraEndpoint.allCases.contains { $0.rawValue == device.localizedName }
-        }
-        let selected = UserDefaults.standard.string(forKey: "OutputEndpoint") ?? CameraEndpoint.obs.rawValue
-        guard let device = endpoints.first(where: { $0.localizedName == selected }) ?? endpoints.first else {
+        let selected = requested ?? UserDefaults.standard.string(forKey: "OutputEndpoint")
+            .flatMap(CameraEndpoint.init(rawValue:)) ?? .obs
+        guard let camera = CMIODevice.find(selected),
+              let device = discovery.devices.first(where: { $0.uniqueID == camera.uid || $0.localizedName == camera.name }) else {
             throw MediaError("No enabled Eye Contact or OBS virtual camera was found.")
         }
         let session = AVCaptureSession()
@@ -26,6 +25,7 @@ enum SelfTest {
         }
         let reader = CameraOutputCounter()
         let queue = DispatchQueue(label: "local.eyecontact.readback")
+        output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(reader, queue: queue)
         session.addInput(input)
         session.addOutput(output)
@@ -40,8 +40,8 @@ enum SelfTest {
         let duration = clock.systemUptime - start
         session.stopRunning()
         guard result.0 > 0 else { throw MediaError("Virtual camera returned no frames.") }
-        print(String(format: "%@ received %d frames at %dx%d in %.2f s (%.1f fps).",
-                     device.localizedName, result.0, result.1, result.2, duration, Double(result.0) / duration))
+        return String(format: "%@ received %d frames at %dx%d in %.2f s (%.1f fps).",
+                      selected.rawValue, result.0, result.1, result.2, duration, Double(result.0) / duration)
     }
 
     static func optimizedSequence(arguments: [String], resources: URL) throws {
@@ -57,7 +57,7 @@ enum SelfTest {
         let color = CGColorSpace(name: CGColorSpace.sRGB)!
         let context = CIContext()
         let pipeline = try FramePipeline(resources: resources)
-        try pipeline.prepare(.optimized)
+        try pipeline.prepareOfflineTracker()
         for file in files {
             guard let image = CIImage(contentsOf: file) else { throw MediaError("Cannot load \(file.lastPathComponent).") }
             let pool = try makePixelPool(width: Int(image.extent.width), height: Int(image.extent.height))
@@ -148,9 +148,9 @@ enum SelfTest {
             context.render(portrait.transformed(by: transform).composited(over: background),
                            to: pixels, bounds: bounds, colorSpace: colorSpace)
             let begin = ProcessInfo.processInfo.systemUptime
-            let frame = TrackedFrame(pixels, detectEyes: true)
+            let eyeRegion = try EyeRegion.detect(pixels)
             let detected = ProcessInfo.processInfo.systemUptime
-            if let region = frame.region {
+            if let region = eyeRegion {
                 detectedCount += 1
                 if let previousRegion {
                     let displacement = hypot(previousRegion.center.x - region.center.x,
@@ -158,8 +158,8 @@ enum SelfTest {
                     maxPreviousError = max(maxPreviousError, displacement)
                 }
             }
-            previousRegion = frame.region
-            guard let (result, corrected) = try pipeline.process(frame.pixels, region: frame.region) else {
+            previousRegion = eyeRegion
+            guard let (result, corrected) = try pipeline.process(pixels, region: eyeRegion) else {
                 throw MediaError("Unable to process the motion test frame.")
             }
             if index > 1 {
@@ -168,7 +168,7 @@ enum SelfTest {
             }
             if corrected {
                 correctedCount += 1
-                guard let (raw, _) = try pipeline.process(frame.pixels, region: nil),
+                guard let (raw, _) = try pipeline.process(pixels, region: nil),
                       difference(result, raw) > 0 else { throw MediaError("Corrected output matches passthrough.") }
             }
         }

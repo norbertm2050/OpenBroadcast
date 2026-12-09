@@ -7,14 +7,24 @@ import Foundation
 import Metal
 import Vision
 
-enum CorrectionFlow: String {
-    case optimized
-    case nvidia
+enum Framing: String, CaseIterable {
+    case original, close, closer, double
+
+    var zoom: CGFloat {
+        switch self {
+        case .original: return 1
+        case .close: return 1.25
+        case .closer: return 1.5
+        case .double: return 2
+        }
+    }
 
     var title: String {
         switch self {
-        case .optimized: return "Mac 优化流程"
-        case .nvidia: return "NVIDIA 原流程移植（实验）"
+        case .original: return "原始画面"
+        case .close: return "1.25×"
+        case .closer: return "1.5×"
+        case .double: return "2×"
         }
     }
 }
@@ -107,13 +117,14 @@ struct EyeRegion {
 final class FramePipeline {
     static let width = 1280
     static let height = 720
-    private let outputBounds = CGRect(x: 0, y: 0, width: FramePipeline.width, height: FramePipeline.height)
+    private let outputBounds: CGRect
     private let patchBounds = CGRect(x: 0, y: 0, width: 256, height: 64)
     private let context: CIContext
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    private let model: EyeContactModel
+    private let model: EyeContactModel?
     private let resources: URL
     let optimizedUsesVision: Bool
+    var framing: Framing = .original
     private var nativeProcessor: NativeGazeProcessor?
     private var gazeFrontend: NativeGazeFrontend?
     private let outputPool: CVPixelBufferPool
@@ -129,14 +140,16 @@ final class FramePipeline {
         return weights.map { $0 / sum }
     }()
 
-    init(resources: URL) throws {
+    init(resources: URL, loadModels: Bool = true,
+         outputSize: CGSize = CGSize(width: FramePipeline.width, height: FramePipeline.height)) throws {
         self.resources = resources
+        outputBounds = CGRect(origin: .zero, size: outputSize)
         optimizedUsesVision = !NativeGazeFrontend.isAvailable(in: resources)
         context = MTLCreateSystemDefaultDevice().map {
             CIContext(mtlDevice: $0, options: [.cacheIntermediates: false])
         } ?? CIContext(options: [.cacheIntermediates: false])
-        model = try EyeContactModel(resources: resources)
-        outputPool = try makePixelPool(width: Self.width, height: Self.height)
+        model = loadModels ? try EyeContactModel(resources: resources) : nil
+        outputPool = try makePixelPool(width: Int(outputSize.width), height: Int(outputSize.height))
         let patchPool = try makePixelPool(width: 256, height: 64)
         guard let a = makePixelBuffer(patchPool), let b = makePixelBuffer(patchPool) else {
             throw MediaError("Cannot allocate eye patch buffers.")
@@ -145,12 +158,9 @@ final class FramePipeline {
         overlayPatch = b
     }
 
-    func prepare(_ flow: CorrectionFlow) throws {
-        if gazeFrontend == nil && (!optimizedUsesVision || flow == .nvidia) {
+    func prepareOfflineTracker() throws {
+        if gazeFrontend == nil && !optimizedUsesVision {
             gazeFrontend = try NativeGazeFrontend(resources: resources)
-        }
-        if flow == .nvidia, nativeProcessor == nil, let gazeFrontend {
-            nativeProcessor = try NativeGazeProcessor(frontend: gazeFrontend)
         }
     }
 
@@ -160,7 +170,7 @@ final class FramePipeline {
         let frame = CIImage(cvPixelBuffer: buffer)
         var image = frame
         var corrected = false
-        if let region, region.headTransition < 0.98 {
+        if let model, let region, region.headTransition < 0.98 {
             context.render(frame.transformed(by: region.toPatch), to: inputPatch,
                            bounds: patchBounds, colorSpace: colorSpace)
             let originalLids = region.lidsInPatch
@@ -179,14 +189,19 @@ final class FramePipeline {
 
     func processOptimized(_ buffer: CVPixelBuffer, options: CorrectionOptions,
                           visionRegion: EyeRegion? = nil) throws -> (CVPixelBuffer, Bool)? {
-        try prepare(.optimized)
+        try prepareOfflineTracker()
         guard let frontend = gazeFrontend else {
             return try process(buffer, region: visionRegion, options: options)
         }
+        let observation = try frontend.observe(buffer, backOffWhenEmpty: true)
+        return try processTracked(buffer, eyeRegion: observation.eyeRegion, options: options)
+    }
+
+    func processTracked(_ buffer: CVPixelBuffer, eyeRegion: NativeEyeRegion?,
+                        options: CorrectionOptions) throws -> (CVPixelBuffer, Bool)? {
         guard let output = makePixelBuffer(outputPool) else { return nil }
         let frame = CIImage(cvPixelBuffer: buffer)
-        let observation = try frontend.observe(buffer, backOffWhenEmpty: true)
-        if let region = observation.eyeRegion {
+        if let model, let region = eyeRegion {
             let head = max(transition(region.relativePitch, from: 15, to: 25),
                            transition(region.relativeYaw, from: 25, to: 30))
             if head < 0.98, hasOpenEyes(region.lids), let transforms = perspectiveTransforms(region, frame: frame) {
@@ -250,8 +265,12 @@ final class FramePipeline {
     }
 
     func processNative(_ buffer: CVPixelBuffer) throws -> (CVPixelBuffer, Bool)? {
+        guard let model else { throw MediaError("Eye Contact requires the local gaze models.") }
         guard let output = makePixelBuffer(outputPool) else { return nil }
-        try prepare(.nvidia)
+        if nativeProcessor == nil {
+            try prepareOfflineTracker()
+            if let gazeFrontend { nativeProcessor = try NativeGazeProcessor(frontend: gazeFrontend) }
+        }
         guard let nativeProcessor else { return nil }
         let result = try nativeProcessor.process(buffer, model: model)
         let image = CIImage(cvPixelBuffer: result.pixels)
@@ -264,16 +283,18 @@ final class FramePipeline {
     }
 
     private func renderOutput(_ image: CIImage, to output: CVPixelBuffer, sourceExtent: CGRect) {
-        if sourceExtent == outputBounds {
+        if sourceExtent == outputBounds && framing == .original {
             context.render(image, to: output, bounds: outputBounds, colorSpace: colorSpace)
             return
         }
-        let scale = min(outputBounds.width / sourceExtent.width, outputBounds.height / sourceExtent.height)
-        let fitted = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            .transformed(by: CGAffineTransform(
-                translationX: (outputBounds.width - sourceExtent.width * scale) / 2,
-                y: (outputBounds.height - sourceExtent.height * scale) / 2
-            ))
+        let zoom = framing.zoom
+        let crop = sourceExtent.insetBy(dx: sourceExtent.width * (1 - 1 / zoom) / 2,
+                                        dy: sourceExtent.height * (1 - 1 / zoom) / 2)
+        let scale = min(outputBounds.width / crop.width, outputBounds.height / crop.height)
+        let translate = CGAffineTransform(translationX: outputBounds.midX - crop.midX * scale,
+                                          y: outputBounds.midY - crop.midY * scale)
+        let fitted = image.cropped(to: crop)
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale).concatenating(translate))
         context.render(fitted.composited(over: CIImage(color: .black).cropped(to: outputBounds)),
                        to: output, bounds: outputBounds, colorSpace: colorSpace)
     }

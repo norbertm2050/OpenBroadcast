@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.nveye2mac.EyeContact</string>
+    <key>CFBundleExecutable</key><string>EyeContact</string>
+    <key>CFBundleName</key><string>Eye Contact</string>
+    <key>CFBundleDisplayName</key><string>Eye Contact</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.3.0</string>
+    <key>CFBundleVersion</key><string>9</string>
+    <key>CFBundleIconFile</key><string>EyeContact</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>EmbeddedCameraExtension</key><false/>
+    <key>NSCameraUsageDescription</key><string>Eye Contact processes your camera locally and sends the corrected video to the selected virtual camera.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key><true/>
+</dict>
+</plist>

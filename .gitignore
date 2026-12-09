@@ -1,0 +1,17 @@
+.DS_Store
+.build/
+.lab/
+dist*/
+models/
+*.mlpackage/
+*.mlmodelc/
+*.app/
+*.zip
+*.plan
+*.engine
+*.pt
+*.pth
+*.safetensors
+*.provisionprofile
+*.xcuserstate
+nvidia-geometry.json

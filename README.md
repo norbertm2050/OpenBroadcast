@@ -1,6 +1,6 @@
 # OpenBroadcast for Apple Silicon
 
-[Download Eye Contact for macOS](https://github.com/norbertm2050/OpenBroadcast/releases/latest/download/OpenBroadcast-macOS-arm64.zip)
+[Download from GitHub Releases](https://github.com/norbertm2050/OpenBroadcast/releases) · [macOS 0.4.7 source preview](https://github.com/norbertm2050/OpenBroadcast/tree/preview/macos-0.4.7)
 
 OpenBroadcast is a macOS menu-bar app for offline eye contact correction in video calls. It sends 720p video to an OBS virtual camera or a separately signed Core Media I/O camera extension. In a model-equipped build, correction uses the NVIDIA Broadcast Eye Contact encoder and decoder.
 
@@ -8,7 +8,15 @@ The Mac pipeline can use the matching NVIDIA face detector, 126-point face landm
 
 ## Install
 
-Unzip the download and move **Eye Contact.app** to Applications. The public zip contains an ad-hoc-signed app. macOS may require opening the app once and then approving it in **System Settings → Privacy & Security**. The app includes passthrough. To enable correction, use **添加本地模型…** from its menu to select a folder containing compatible models you are authorized to use. The next section lists the expected files. [Apple's app launch guidance](https://support.apple.com/en-us/102445)
+**Apple Silicon, macOS 14+.** On [GitHub Releases](https://github.com/norbertm2050/OpenBroadcast/releases), choose `OpenBroadcast-macOS-arm64.zip` under **Assets**, not GitHub's automatically generated “Source code” ZIP. Unzip it, move **Eye Contact.app** to Applications, and approve camera access when prompted.
+
+**Check the release notes first.** The currently public **0.4.1** download is a passthrough build with optional local model import. For eye correction without a separate model setup, choose a published release that explicitly says all four models are bundled; a source preview is not an installer. To use the current build in calls, first enable **OBS Virtual Camera** or **GhaustCam** and select that device in both apps. OBS need not run in the background. A build with our own signed camera extension will explicitly say so. For ad-hoc builds, see [Apple's app launch guidance](https://support.apple.com/en-us/102445).
+
+### Copy for your AI agent
+
+```text
+Install OpenBroadcast on this Apple Silicon Mac (macOS 14+) from https://github.com/norbertm2050/OpenBroadcast/releases. Use only a Release asset named OpenBroadcast-macOS-arm64.zip whose notes explicitly confirm the bundled models; don't use the Source code ZIP. If no such published release is available, stop and tell me. Verify the ZIP with the release's SHA256SUMS.txt, extract it, and put Eye Contact.app in /Applications. Ask before replacing an existing copy or installing any dependency. Let me approve macOS prompts myself. Do not bypass Gatekeeper or silently install OBS or GhaustCam. If this build requires one of those extensions and neither is enabled, tell me before claiming the camera is ready.
+```
 
 ## Build
 
@@ -19,7 +27,7 @@ sh macapp/build.sh dist-local
 "dist-local/Eye Contact.app/Contents/MacOS/EyeContact" --menu-smoke-test
 ```
 
-The repository contains the application source and build tools. The downloadable app and source checkout contain no NVIDIA models or calibration data. Supply the following files at runtime or include them in a local build.
+The repository contains the application source and build tools. This source checkout and the 0.4.1 download contain no NVIDIA models or calibration data. Supply the following files at runtime or include them in a local build.
 
 ```text
 model-assets/

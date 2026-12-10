@@ -7,26 +7,31 @@ import Foundation
 import Metal
 import Vision
 
-enum Framing: String, CaseIterable {
-    case original, close, closer, double
+struct Framing: Equatable {
+    static let original = Framing(areaPercent: 100)
+    let areaPercent: Double
 
-    var zoom: CGFloat {
-        switch self {
-        case .original: return 1
-        case .close: return 1.25
-        case .closer: return 1.5
-        case .double: return 2
+    init(areaPercent: Double) {
+        self.areaPercent = areaPercent.isFinite ? max(20, min(100, areaPercent)) : 100
+    }
+
+    init(savedPercent: NSNumber?, legacy: String?) {
+        if let savedPercent {
+            self.init(areaPercent: savedPercent.doubleValue)
+        } else {
+            let oldZoom: Double
+            switch legacy {
+            case "close": oldZoom = 1.25
+            case "closer": oldZoom = 1.5
+            case "double": oldZoom = 2
+            default: oldZoom = 1
+            }
+            self.init(areaPercent: 100 / (oldZoom * oldZoom))
         }
     }
 
-    var title: String {
-        switch self {
-        case .original: return "原始画面"
-        case .close: return "1.25×"
-        case .closer: return "1.5×"
-        case .double: return "2×"
-        }
-    }
+    // The percentage measures visible area, not side length.
+    var zoom: CGFloat { CGFloat(sqrt(100 / areaPercent)) }
 }
 
 struct EyeRegion {
@@ -34,7 +39,8 @@ struct EyeRegion {
     let width: CGFloat
     let angle: CGFloat
     let lids: [[CGPoint]]
-    let headTransition: Float
+    let pitch: Double
+    let yaw: Double
 
     var toPatch: CGAffineTransform {
         let scale = 256 / width
@@ -55,10 +61,8 @@ struct EyeRegion {
         guard let pose = rectangles.results?.max(by: {
             $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
         }) else { return nil }
-        let headYaw = transition(pose.yaw?.doubleValue ?? 0, from: 25, to: 30)
-        let headPitch = transition(pose.pitch?.doubleValue ?? 0, from: 15, to: 25)
-        let headTransition = max(headYaw, headPitch)
-        guard headTransition < 0.98 else { return nil }
+        let yaw = pose.yaw?.doubleValue ?? 0
+        let pitch = pose.pitch?.doubleValue ?? 0
         let request = VNDetectFaceLandmarksRequest()
         request.inputFaceObservations = [pose]
         try handler.perform([request])
@@ -89,14 +93,10 @@ struct EyeRegion {
         let center = CGPoint(x: (first.x + second.x) / 2 + 0.04 * distance * sin(angle),
                              y: (first.y + second.y) / 2 - 0.04 * distance * cos(angle))
         let region = EyeRegion(center: center, width: 1.70 * distance, angle: angle,
-                               lids: eyes, headTransition: headTransition)
+                               lids: eyes, pitch: pitch, yaw: yaw)
         let eyeExtent = CGRect(x: 0, y: 0, width: 256, height: 64).applying(region.toPatch.inverted())
         guard CGRect(x: 0, y: 0, width: imageW, height: imageH).contains(eyeExtent) else { return nil }
-        // Measure lid opening in the roll-corrected crop to avoid treating tilt as an open eye.
-        return region.lidsInPatch.allSatisfy { eye in
-            let bounds = EyeRegion.bounds(eye)
-            return bounds.width >= 14 && bounds.height >= 0.13 * bounds.width
-        } ? region : nil
+        return region
     }
 
     var lidsInPatch: [[CGPoint]] {
@@ -111,6 +111,36 @@ struct EyeRegion {
 
     static func bounds(_ points: [CGPoint]) -> CGRect {
         points.reduce(.null) { $0.union(CGRect(origin: $1, size: .zero)) }
+    }
+}
+
+// State is opacity only; geometry and pixels always belong to the current frame.
+private struct EyeVisibilityGate {
+    var opacity: Float = 0
+    var reacquiring = false
+    var goodSamples = 0
+    var initialized = false
+
+    mutating func reject() {
+        opacity = 0
+        goodSamples = 0
+        reacquiring = true
+        initialized = true
+    }
+
+    mutating func update(_ local: Float, visibility: Float, interval: TimeInterval) -> Float {
+        let target = min(local, visibility)
+        guard target.isFinite, target > 0.02 else { reject(); return 0 }
+        if reacquiring {
+            // After a loss do not flash from a single good frame or chatter at the cutoff.
+            guard local >= 0.10 else { reject(); return 0 }
+            goodSamples += 1
+            guard goodSamples >= 2 else { return 0 }
+            reacquiring = false
+        }
+        opacity = initialized ? min(target, opacity + Float(interval) * 7.5) : target
+        initialized = true
+        return opacity
     }
 }
 
@@ -134,6 +164,9 @@ final class FramePipeline {
     private var dilatedMask = [UInt8](repeating: 0, count: 256 * 64)
     private var featheredMask = [UInt8](repeating: 0, count: 256 * 64)
     private var correctedPixels = [UInt8](repeating: 0, count: 256 * 64 * 3)
+    private var visibilityGates = [EyeVisibilityGate(), EyeVisibilityGate()]
+    private var previousFrameTime: TimeInterval?
+    private var previousPositiveInterval: TimeInterval?
     private let gaussian: [Float] = {
         let weights = (-7...7).map { exp(-0.5 * pow(Float($0) / 3.4, 2)) }
         let sum = weights.reduce(0, +)
@@ -165,26 +198,22 @@ final class FramePipeline {
     }
 
     func process(_ buffer: CVPixelBuffer, region: EyeRegion?,
-                 options: CorrectionOptions = CorrectionOptions()) throws -> (CVPixelBuffer, Bool)? {
+                 options: CorrectionOptions = CorrectionOptions(),
+                 frameTime: TimeInterval? = nil) throws -> (CVPixelBuffer, Bool)? {
+        let interval = frameInterval(frameTime)
         guard let output = makePixelBuffer(outputPool) else { return nil }
         let frame = CIImage(cvPixelBuffer: buffer)
-        var image = frame
-        var corrected = false
-        if let model, let region, region.headTransition < 0.98 {
-            context.render(frame.transformed(by: region.toPatch), to: inputPatch,
-                           bounds: patchBounds, colorSpace: colorSpace)
-            let originalLids = region.lidsInPatch
-            if (!options.protectOcclusion || hasVisibleEyeTexture(originalLids)),
-               let (tensor, lids) = try model.predict(inputPatch, headTransition: region.headTransition, options: options),
-               makeMask(original: originalLids, corrected: lids) {
-                try fillOverlay(tensor)
-                let patch = CIImage(cvPixelBuffer: overlayPatch, options: [.colorSpace: colorSpace])
-                image = patch.transformed(by: region.toPatch.inverted()).composited(over: frame)
-                corrected = true
+        if let region {
+            let head = Self.headAmount(pitch: region.pitch, yaw: region.yaw, roll: region.angle)
+            if let patch = try correctedPatch(frame.transformed(by: region.toPatch), lids: region.lidsInPatch,
+                                              head: head, options: options, interval: interval) {
+                let overlay = patch.transformed(by: region.toPatch.inverted())
+                renderOutput(overlay.composited(over: frame), to: output, sourceExtent: frame.extent)
+                return (output, true)
             }
+            return originalFrame(frame, to: output, didEvaluateEyes: true)
         }
-        renderOutput(image, to: output, sourceExtent: frame.extent)
-        return (output, corrected)
+        return originalFrame(frame, to: output)
     }
 
     func processOptimized(_ buffer: CVPixelBuffer, options: CorrectionOptions,
@@ -198,34 +227,98 @@ final class FramePipeline {
     }
 
     func processTracked(_ buffer: CVPixelBuffer, eyeRegion: NativeEyeRegion?,
-                        options: CorrectionOptions) throws -> (CVPixelBuffer, Bool)? {
+                        options: CorrectionOptions, frameTime: TimeInterval? = nil) throws -> (CVPixelBuffer, Bool)? {
+        let interval = frameInterval(frameTime)
         guard let output = makePixelBuffer(outputPool) else { return nil }
         let frame = CIImage(cvPixelBuffer: buffer)
-        if let model, let region = eyeRegion {
-            let head = max(transition(region.relativePitch, from: 15, to: 25),
-                           transition(region.relativeYaw, from: 25, to: 30))
-            if head < 0.98, hasOpenEyes(region.lids), let transforms = perspectiveTransforms(region, frame: frame) {
-                context.render(transforms.crop, to: inputPatch, bounds: patchBounds, colorSpace: colorSpace)
-                if (!options.protectOcclusion || hasVisibleEyeTexture(region.lids)),
-                   let (tensor, lids) = try model.predict(inputPatch, headTransition: head, options: options),
-                   makeMask(original: region.lids, corrected: lids) {
-                    try fillOverlay(tensor)
-                    let patch = CIImage(cvPixelBuffer: overlayPatch, options: [.colorSpace: colorSpace])
+        if let region = eyeRegion {
+            let head = Self.headAmount(pitch: region.relativePitch, yaw: region.relativeYaw, roll: region.relativeRoll)
+            if head > 0.02, let transforms = perspectiveTransforms(region, frame: frame) {
+                if let patch = try correctedPatch(transforms.crop, lids: region.lids, head: head,
+                                                  options: options, interval: interval, safeLid: transforms.safeLid) {
                     let overlay = perspective(patch, extent: patchBounds, corners: transforms.frameCorners)
                     renderOutput(overlay.composited(over: frame), to: output, sourceExtent: frame.extent)
                     return (output, true)
                 }
+                return originalFrame(frame, to: output, didEvaluateEyes: true)
             }
         }
+        return originalFrame(frame, to: output)
+    }
+
+    private func rejectEyes() {
+        visibilityGates[0].reject()
+        visibilityGates[1].reject()
+    }
+
+    private func originalFrame(_ frame: CIImage, to output: CVPixelBuffer,
+                               didEvaluateEyes: Bool = false) -> (CVPixelBuffer, Bool) {
+        if !didEvaluateEyes { rejectEyes() }
         renderOutput(frame, to: output, sourceExtent: frame.extent)
         return (output, false)
     }
 
-    private func hasOpenEyes(_ lids: [[CGPoint]]) -> Bool {
-        lids.allSatisfy {
-            let box = EyeRegion.bounds($0)
-            return box.width >= 14 && box.height >= 0.13 * box.width
+    private static func headAmount(pitch: Double, yaw: Double, roll: Double) -> Float {
+        guard pitch.isFinite, yaw.isFinite, roll.isFinite else { return 0 }
+        let scale = 180 / Double.pi
+        return 1 - max(softRamp(abs(pitch) * scale, from: 15, to: 25),
+                       softRamp(abs(yaw) * scale, from: 20, to: 30),
+                       softRamp(abs(roll) * scale, from: 14, to: 30))
+    }
+
+    private func frameInterval(_ time: TimeInterval?) -> TimeInterval {
+        defer { previousFrameTime = time }
+        guard let time, let previousFrameTime else { return 1 / 30 }
+        let elapsed = time - previousFrameTime
+        guard elapsed.isFinite, elapsed > 0 else {
+            rejectEyes()
+            previousPositiveInterval = nil
+            return 1 / 30
         }
+        // A gap is relative to the recent delivered cadence, not a fixed
+        // cutoff that rejects every good sample at 5/6 Hz. A real pause still
+        // drops the old visibility; never retain old geometry or eye pixels.
+        let gapLimit = max(0.15, min(0.40, 1.75 * (previousPositiveInterval ?? 1 / 30)))
+        previousPositiveInterval = min(0.40, elapsed)
+        if elapsed > gapLimit { rejectEyes() }
+        return min(0.050, elapsed)
+    }
+
+    private func correctedPatch(_ crop: CIImage, lids: [[CGPoint]], head: Float,
+                                options: CorrectionOptions, interval: TimeInterval,
+                                safeLid: (([CGPoint]) -> Bool)? = nil) throws -> CIImage? {
+        guard let model, head > 0.02, lids.count == 2 else { rejectEyes(); return nil }
+        var amounts = lids.map { eye -> Float in
+            guard eye.count >= 3, eye.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return 0 }
+            let box = EyeRegion.bounds(eye)
+            guard box.width > 0, patchBounds.contains(box) else { return 0 }
+            return min(softRamp(box.width, from: 14, to: 18),
+                       softRamp(box.height / box.width, from: 0.13, to: 0.18))
+        }
+        guard amounts.contains(where: { $0 > 0.02 }) else { rejectEyes(); return nil }
+        context.render(crop, to: inputPatch, bounds: patchBounds, colorSpace: colorSpace)
+        if options.protectOcclusion {
+            let textures = eyeTextureAmounts(lids, candidates: amounts)
+            amounts[0] = min(amounts[0], textures[0])
+            amounts[1] = min(amounts[1], textures[1])
+        }
+        guard amounts.contains(where: { $0 > 0.02 }),
+              let result = try model.predict(inputPatch, headAmount: head, options: options),
+              result.lids.count == 2 else { rejectEyes(); return nil }
+        for i in 0..<2 {
+            if amounts[i] > 0.02 {
+                if let safeLid, !safeLid(result.lids[i]) { rejectEyes(); return nil }
+                amounts[i] = min(amounts[i],
+                                 decodedEyeAmount(original: lids[i], corrected: result.lids[i]))
+            }
+            amounts[i] = visibilityGates[i].update(amounts[i], visibility: result.visibility, interval: interval)
+        }
+        let peak = max(amounts[0], amounts[1])
+        guard peak > 0.02 else { return nil }
+        guard makeMask(original: lids, corrected: result.lids,
+                       gains: [amounts[0] / peak, amounts[1] / peak]) else { rejectEyes(); return nil }
+        try fillOverlay(result.image, opacity: peak)
+        return CIImage(cvPixelBuffer: overlayPatch, options: [.colorSpace: colorSpace])
     }
 
     private func perspective(_ image: CIImage, extent: CGRect, corners: [CGPoint]) -> CIImage {
@@ -239,7 +332,7 @@ final class FramePipeline {
     }
 
     private func perspectiveTransforms(_ region: NativeEyeRegion, frame: CIImage)
-        -> (crop: CIImage, frameCorners: [CGPoint])? {
+        -> (crop: CIImage, frameCorners: [CGPoint], safeLid: (([CGPoint]) -> Bool)?)? {
         func corners(of extent: CGRect) -> [CGPoint] {
             [CGPoint(x: extent.minX, y: extent.maxY), CGPoint(x: extent.maxX, y: extent.maxY),
              CGPoint(x: extent.maxX, y: extent.minY), CGPoint(x: extent.minX, y: extent.minY)]
@@ -250,18 +343,49 @@ final class FramePipeline {
             let p = NativeEyeRegion.project(region.fromPatch, $0.x - 0.5, 63.5 - $0.y)
             return CGPoint(x: p.x + 0.5, y: frame.extent.height - 0.5 - p.y)
         }
-        guard frameCorners.allSatisfy({ $0.x.isFinite && $0.y.isFinite }),
-              frame.extent.contains(EyeRegion.bounds(frameCorners)) else { return nil }
-        let source = EyeRegion.bounds(frameCorners).insetBy(dx: -1, dy: -1)
-            .integral.intersection(frame.extent)
+        guard frameCorners.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+        let footprint = EyeRegion.bounds(frameCorners)
+        let expanded = footprint.insetBy(dx: -1, dy: -1).integral
+        let source: CGRect
+        let sourceImage: CIImage
+        let safeLid: (([CGPoint]) -> Bool)?
+        if frame.extent.contains(footprint) {
+            // Exact legacy sampling for the common fully visible crop.
+            source = expanded.intersection(frame.extent)
+            sourceImage = frame
+            safeLid = nil
+        } else {
+            // A few missing context pixels are not a missing eye. Extend
+            // context only; no synthesized eye/feather pixels may touch the
+            // extension. Check both source and decoded lids before compositing.
+            let marginX = min(4, footprint.width * 0.025)
+            let marginY = min(4, footprint.height * 0.04)
+            guard frame.extent.insetBy(dx: -marginX, dy: -marginY).contains(footprint) else { return nil }
+            let real = frame.extent.insetBy(dx: 1, dy: 1)
+            let frameHeight = frame.extent.height
+            let check: ([CGPoint]) -> Bool = { points in
+                guard points.count >= 3, points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return false }
+                // Maximum-filter radius 5 + Gaussian radius 7 + interpolation.
+                let support = EyeRegion.bounds(points).insetBy(dx: -14, dy: -14)
+                return corners(of: support).allSatisfy {
+                    let p = NativeEyeRegion.project(region.fromPatch, $0.x, $0.y)
+                    return p.x.isFinite && p.y.isFinite &&
+                           real.contains(CGPoint(x: p.x + 0.5, y: frameHeight - 0.5 - p.y))
+                }
+            }
+            guard region.lids.count == 2, region.lids.allSatisfy(check) else { return nil }
+            source = expanded
+            sourceImage = frame.clampedToExtent()
+            safeLid = check
+        }
         let cropCorners = corners(of: source).map {
             let p = NativeEyeRegion.project(region.toPatch, $0.x - 0.5, frame.extent.height - 0.5 - $0.y)
             return CGPoint(x: p.x + 0.5, y: 63.5 - p.y)
         }
         guard cropCorners.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
-        let crop = perspective(frame.cropped(to: source), extent: source, corners: cropCorners)
+        let crop = perspective(sourceImage.cropped(to: source), extent: source, corners: cropCorners)
             .cropped(to: patchBounds)
-        return (crop, frameCorners)
+        return (crop, frameCorners, safeLid)
     }
 
     func processNative(_ buffer: CVPixelBuffer) throws -> (CVPixelBuffer, Bool)? {
@@ -280,6 +404,9 @@ final class FramePipeline {
 
     func resetTracking() {
         gazeFrontend?.resetTracking()
+        visibilityGates = [EyeVisibilityGate(), EyeVisibilityGate()]
+        previousFrameTime = nil
+        previousPositiveInterval = nil
     }
 
     private func renderOutput(_ image: CIImage, to output: CVPixelBuffer, sourceExtent: CGRect) {
@@ -299,16 +426,17 @@ final class FramePipeline {
                        to: output, bounds: outputBounds, colorSpace: colorSpace)
     }
 
-    private func hasVisibleEyeTexture(_ eyelids: [[CGPoint]]) -> Bool {
-        guard CVPixelBufferLockBaseAddress(inputPatch, .readOnly) == kCVReturnSuccess else { return false }
+    private func eyeTextureAmounts(_ eyelids: [[CGPoint]], candidates: [Float]) -> [Float] {
+        guard CVPixelBufferLockBaseAddress(inputPatch, .readOnly) == kCVReturnSuccess else { return [0, 0] }
         defer { CVPixelBufferUnlockBaseAddress(inputPatch, .readOnly) }
-        guard let bytes = CVPixelBufferGetBaseAddress(inputPatch)?.assumingMemoryBound(to: UInt8.self) else { return false }
+        guard let bytes = CVPixelBufferGetBaseAddress(inputPatch)?.assumingMemoryBound(to: UInt8.self) else { return [0, 0] }
         let stride = CVPixelBufferGetBytesPerRow(inputPatch)
-        return eyelids.allSatisfy { points in
-            let bounds = EyeRegion.bounds(points)
+        return eyelids.indices.map { i -> Float in
+            guard candidates[i] > 0.02 else { return 0 }
+            let bounds = EyeRegion.bounds(eyelids[i])
             let center = bounds.insetBy(dx: bounds.width * 0.22, dy: bounds.height * 0.22)
                 .integral.intersection(patchBounds)
-            guard center.width >= 5, center.height >= 3 else { return false }
+            guard center.width >= 5, center.height >= 3 else { return 0 }
             var histogram = [Int](repeating: 0, count: 256)
             for y in Int(center.minY)..<Int(center.maxY) {
                 for x in Int(center.minX)..<Int(center.maxX) {
@@ -326,20 +454,26 @@ final class FramePipeline {
                 let wasBelowLower = seen < pixels / 10
                 seen += count
                 if wasBelowLower && seen >= pixels / 10 { lower = level }
-                if seen >= (pixels * 9) / 10 { return level - lower >= 7 }
+                if seen >= (pixels * 9) / 10 {
+                    return softRamp(Double(level - lower), from: 6, to: 12)
+                }
             }
-            return false
+            return 0
         }
     }
 
-    private func makeMask(original: [[CGPoint]], corrected: [[CGPoint]]) -> Bool {
-        for (originalLid, correctedLid) in zip(original, corrected) {
-            guard correctedLid.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return false }
-            let a = EyeRegion.bounds(originalLid)
-            let b = EyeRegion.bounds(correctedLid)
-            guard patchBounds.contains(b), a.insetBy(dx: -24, dy: -12).contains(b),
-                  b.width >= a.width * 0.5, b.height >= 3, b.height <= a.height * 1.8 else { return false }
-        }
+    private func decodedEyeAmount(original: [CGPoint], corrected: [CGPoint]) -> Float {
+        guard corrected.count >= 3, corrected.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return 0 }
+        let a = EyeRegion.bounds(original)
+        let b = EyeRegion.bounds(corrected)
+        guard a.width > 0, a.height > 0, patchBounds.contains(b),
+              a.insetBy(dx: -24, dy: -12).contains(b) else { return 0 }
+        return min(softRamp(b.width / a.width, from: 0.5, to: 0.65),
+                   softRamp(b.height, from: 3, to: 4.5),
+                   1 - softRamp(b.height / a.height, from: 1.55, to: 1.8))
+    }
+
+    private func makeMask(original: [[CGPoint]], corrected: [[CGPoint]], gains: [Float]) -> Bool {
         let rasterized = mask.withUnsafeMutableBytes { bytes in
             guard let canvas = CGContext(data: bytes.baseAddress, width: 256, height: 64,
                                          bitsPerComponent: 8, bytesPerRow: 256,
@@ -349,12 +483,14 @@ final class FramePipeline {
             canvas.fill(patchBounds)
             canvas.translateBy(x: 0, y: 64)
             canvas.scaleBy(x: 1, y: -1)
-            canvas.setFillColor(gray: 1, alpha: 1)
-            for lid in original + corrected {
-                canvas.beginPath()
-                canvas.addLines(between: lid)
-                canvas.closePath()
-                canvas.fillPath()
+            for i in 0..<2 where gains[i] > 0 {
+                canvas.setFillColor(gray: CGFloat(gains[i]), alpha: 1)
+                for lid in [original[i], corrected[i]] {
+                    canvas.beginPath()
+                    canvas.addLines(between: lid)
+                    canvas.closePath()
+                    canvas.fillPath()
+                }
             }
             return true
         }
@@ -376,8 +512,10 @@ final class FramePipeline {
         }
     }
 
-    private func fillOverlay(_ tensor: MLMultiArray) throws {
-        CVPixelBufferLockBaseAddress(overlayPatch, [])
+    private func fillOverlay(_ tensor: MLMultiArray, opacity: Float) throws {
+        guard CVPixelBufferLockBaseAddress(overlayPatch, []) == kCVReturnSuccess else {
+            throw MediaError("Cannot lock eye patch.")
+        }
         defer { CVPixelBufferUnlockBaseAddress(overlayPatch, []) }
         guard let base = CVPixelBufferGetBaseAddress(overlayPatch) else {
             throw MediaError("Cannot write eye patch.")
@@ -391,8 +529,19 @@ final class FramePipeline {
         func byte(_ value: Float) -> UInt8 {
             value.isFinite ? UInt8((max(0, min(1, value)) * 255).rounded()) : 0
         }
-        for y in 0..<64 {
-            for x in 0..<256 {
+        // Only convert pixels within the feathered mask plus the single-pixel
+        // halo read by sharpening. Scan the actual mask, not inferred geometry.
+        var minX = 255, minY = 63, maxX = 0, maxY = 0
+        for y in 1..<63 {
+            for x in 1..<255 where featheredMask[y * 256 + x] != 0 {
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        memset(base, 0, stride * 64)
+        guard minX <= maxX, minY <= maxY else { return }
+        for y in (minY - 1)...(maxY + 1) {
+            for x in (minX - 1)...(maxX + 1) {
                 let index = y * rowStride + x * pixelStride
                 let pixel = (y * 256 + x) * 3
                 correctedPixels[pixel] = byte(values[channelStride * 2 + index])
@@ -400,28 +549,21 @@ final class FramePipeline {
                 correctedPixels[pixel + 2] = byte(values[index])
             }
         }
-        for y in 0..<64 {
-            for x in 0..<256 {
+        for y in minY...maxY {
+            for x in minX...maxX {
+                let i = y * 256 + x
+                guard featheredMask[i] != 0 else { continue }
                 let pixel = y * stride + x * 4
                 // Taper near the crop boundary before inverse sampling.
                 let edge = min(x, 255 - x, y, 63 - y)
-                guard edge > 0 else {
-                    for channel in 0..<4 { pixels[pixel + channel] = 0 }
-                    continue
-                }
-                let i = y * 256 + x
-                let alpha = Float(featheredMask[i]) / 255 * min(1, Float(edge) / 5)
-                if alpha > 0 {
-                    for channel in 0..<3 {
-                        let j = i * 3 + channel
-                        let center = Float(correctedPixels[j])
-                        let sum = Float(correctedPixels[j - 3]) + Float(correctedPixels[j + 3])
-                            + Float(correctedPixels[j - 768]) + Float(correctedPixels[j + 768])
-                        let sharpened = center + 0.294 * (4 * center - sum)
-                        pixels[pixel + channel] = byte(max(0, min(255, sharpened)) / 255 * alpha)
-                    }
-                } else {
-                    for channel in 0..<3 { pixels[pixel + channel] = 0 }
+                let alpha = opacity * Float(featheredMask[i]) / 255 * min(1, Float(edge) / 5)
+                for channel in 0..<3 {
+                    let j = i * 3 + channel
+                    let center = Float(correctedPixels[j])
+                    let sum = Float(correctedPixels[j - 3]) + Float(correctedPixels[j + 3])
+                        + Float(correctedPixels[j - 768]) + Float(correctedPixels[j + 768])
+                    let sharpened = center + 0.294 * (4 * center - sum)
+                    pixels[pixel + channel] = byte(max(0, min(255, sharpened)) / 255 * alpha)
                 }
                 pixels[pixel + 3] = byte(alpha)
             }

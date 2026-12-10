@@ -51,14 +51,19 @@ func makePixelBuffer(_ pool: CVPixelBufferPool, limit: Int = 8) -> CVPixelBuffer
     return status == kCVReturnSuccess ? buffer : nil
 }
 
-func makeSample(_ image: CVPixelBuffer, presentationTime: CMTime = CMClockGetTime(
-    CMClockGetHostTimeClock()
-)) throws -> CMSampleBuffer {
+private func imageFormat(_ image: CVPixelBuffer) throws -> CMVideoFormatDescription {
     var format: CMVideoFormatDescription?
     let status = CMVideoFormatDescriptionCreateForImageBuffer(
         allocator: kCFAllocatorDefault, imageBuffer: image, formatDescriptionOut: &format
     )
     guard status == noErr, let format else { throw MediaError("Video format error \(status)") }
+    return format
+}
+
+func makeSample(_ image: CVPixelBuffer, presentationTime: CMTime = CMClockGetTime(
+    CMClockGetHostTimeClock()
+), formatDescription: CMVideoFormatDescription? = nil) throws -> CMSampleBuffer {
+    let format = try formatDescription ?? imageFormat(image)
     var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
                                    presentationTimeStamp: presentationTime, decodeTimeStamp: .invalid)
     var sample: CMSampleBuffer?
@@ -83,13 +88,15 @@ struct CMIODevice {
     private static func objectIDs(_ id: CMIOObjectID, _ selector: Int) -> [UInt32] {
         var key = address(selector)
         var length: UInt32 = 0
-        guard CMIOObjectGetPropertyDataSize(id, &key, 0, nil, &length) == noErr, length > 0 else { return [] }
+        guard CMIOObjectGetPropertyDataSize(id, &key, 0, nil, &length) == noErr, length > 0,
+              length.isMultiple(of: UInt32(MemoryLayout<UInt32>.size)) else { return [] }
         var ids = [UInt32](repeating: 0, count: Int(length) / MemoryLayout<UInt32>.size)
         var used: UInt32 = 0
         let status = ids.withUnsafeMutableBytes {
             CMIOObjectGetPropertyData(id, &key, 0, nil, length, &used, $0.baseAddress!)
         }
-        return status == noErr ? Array(ids.prefix(Int(used) / MemoryLayout<UInt32>.size)) : []
+        guard status == noErr, used <= length, used.isMultiple(of: UInt32(MemoryLayout<UInt32>.size)) else { return [] }
+        return Array(ids.prefix(Int(used) / MemoryLayout<UInt32>.size))
     }
 
     private static func string(_ id: CMIOObjectID, _ selector: Int) -> String? {
@@ -114,16 +121,17 @@ struct CMIODevice {
             var key = Self.address(kCMIOStreamPropertyDirection)
             var direction: UInt32 = 0
             var used: UInt32 = 0
-            guard CMIOObjectGetPropertyData(stream, &key, 0, nil, 4, &used, &direction) == noErr else {
+            guard CMIOObjectGetPropertyData(stream, &key, 0, nil, 4, &used, &direction) == noErr,
+                  used == 4 else {
                 return nil
             }
             return (stream, direction)
         }
     }
 
-    static func find(_ endpoint: CameraEndpoint) -> CMIODevice? {
+    static func find(_ endpoint: CameraEndpoint, among inventory: [CMIODevice] = CMIODevice.devices()) -> CMIODevice? {
         if endpoint == .ghaust {
-            return devices().first { device in
+            return inventory.first { device in
                 // GhaustCam uses a new device UUID after renaming. Its device
                 // name property stays available on the new device.
                 var nameProperty = address(0x67636E6D) // 'gcnm'
@@ -132,7 +140,7 @@ struct CMIODevice {
             }
         }
         guard let id = endpoint.deviceID else { return nil }
-        return devices().first { $0.uid.caseInsensitiveCompare(id) == .orderedSame }
+        return inventory.first { $0.uid.caseInsensitiveCompare(id) == .orderedSame }
     }
 }
 
@@ -141,6 +149,10 @@ final class VirtualCameraWriter {
     private let device: CMIODevice
     private let stream: CMIOStreamID
     private var queue: CMSimpleQueue?
+    private var imageFormatDescription: CMVideoFormatDescription?
+    private let maxQueuedFrames: Int32
+    var preferSinglePending = CommandLine.arguments.contains("--one-slot-output")
+    var queuedFrames: Int32 { queue.map(CMSimpleQueueGetCount) ?? 0 }
     private var started = false
 
     init(_ endpoint: CameraEndpoint) throws {
@@ -158,7 +170,12 @@ final class VirtualCameraWriter {
         guard queueStatus == noErr, let unmanagedQueue else {
             throw MediaError("Cannot open \(endpoint.rawValue) video queue (\(queueStatus)).")
         }
-        queue = unmanagedQueue.takeRetainedValue()
+        let sinkQueue = unmanagedQueue.takeRetainedValue()
+        // Do not render a frame when a one-slot sink already holds one.
+        // The latency bound never exceeds the actual negotiated CMIO queue.
+        maxQueuedFrames = min(endpoint == .ghaust ? 1 : 2, CMSimpleQueueGetCapacity(sinkQueue))
+        guard maxQueuedFrames > 0 else { throw MediaError("Virtual camera has no writable queue capacity.") }
+        queue = sinkQueue
         let startStatus = CMIODeviceStartStream(device.id, stream)
         guard startStatus == noErr else {
             throw MediaError("Cannot start \(endpoint.rawValue) (\(startStatus)). If OBS is publishing, stop its output first.")
@@ -167,13 +184,19 @@ final class VirtualCameraWriter {
     }
 
     var canAcceptFrame: Bool {
-        queue.map { CMSimpleQueueGetCount($0) < (endpoint == .ghaust ? 1 : 2) } ?? false
+        queue != nil && queuedFrames < (preferSinglePending ? 1 : maxQueuedFrames)
     }
 
     @discardableResult
-    func send(_ image: CVPixelBuffer) throws -> Bool {
+    func send(_ image: CVPixelBuffer, presentationTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) throws -> Bool {
         guard let queue, canAcceptFrame else { return false }
-        let sample = try makeSample(image)
+        // Reuse the format only while pixel layout and relevant attachments match.
+        if imageFormatDescription.map({
+            CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: image)
+        }) != true {
+            imageFormatDescription = try imageFormat(image)
+        }
+        let sample = try makeSample(image, presentationTime: presentationTime, formatDescription: imageFormatDescription)
         let retained = Unmanaged.passRetained(sample)
         let status = CMSimpleQueueEnqueue(queue, element: retained.toOpaque())
         if status != noErr { retained.release() }
@@ -185,6 +208,7 @@ final class VirtualCameraWriter {
         started = false
         CMIODeviceStopStream(device.id, stream)
         queue = nil
+        imageFormatDescription = nil
     }
 
     deinit { stop() }

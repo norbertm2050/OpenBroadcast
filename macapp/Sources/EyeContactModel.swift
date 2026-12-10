@@ -39,6 +39,7 @@ final class EyeContactModel {
     private let decoder: MLModel
     private let input: MLMultiArray
     private let gaze: MLMultiArray
+    private let encoderFeatures: MLDictionaryFeatureProvider
 
     static func isAvailable(in resources: URL) -> Bool {
         ["encoder", "decoder"].allSatisfy { name in
@@ -66,26 +67,33 @@ final class EyeContactModel {
         decoder = try load("decoder")
         input = try MLMultiArray(shape: [1, 3, 64, 256], dataType: .float32)
         gaze = try MLMultiArray(shape: [1, 2], dataType: .float32)
+        // The tensor is updated in place; only its immutable feature-name mapping is shared.
+        encoderFeatures = try MLDictionaryFeatureProvider(dictionary: ["input_image": input])
     }
 
-    func predict(_ patch: CVPixelBuffer, headTransition: Float,
-                 options: CorrectionOptions) throws -> (image: MLMultiArray, lids: [[CGPoint]])? {
-        try predict(patch) { pitch, yaw in
+    func predict(_ patch: CVPixelBuffer, headAmount: Float,
+                 options: CorrectionOptions) throws -> (image: MLMultiArray, lids: [[CGPoint]], visibility: Float)? {
+        var visibility: Float = 0
+        let prediction = try predict(patch) { pitch, yaw in
             let (lower, upper) = options.range.gazeThresholds
-            let gazeTransition = transition(Double(max(abs(pitch), abs(yaw))), from: lower, to: upper)
-            let sourceFraction = 1 - options.strength.fraction * (1 - max(gazeTransition, headTransition))
-            guard sourceFraction < 0.98 else { return nil }
+            let degrees = Double(max(abs(pitch), abs(yaw))) * 180 / .pi
+            visibility = min(1 - softRamp(degrees, from: lower, to: upper), headAmount)
+            guard visibility > 0.02 else { return nil }
+            let sourceFraction = 1 - options.strength.fraction * visibility
             return (sourceFraction * pitch, sourceFraction * yaw)
         }
+        guard let prediction else { return nil }
+        return (prediction.image, prediction.lids, visibility)
     }
 
     func predict(_ patch: CVPixelBuffer, target: (Float, Float) -> (Float, Float)?)
         throws -> (image: MLMultiArray, lids: [[CGPoint]])? {
         try fillInput(patch)
-        let encoded = try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: ["input_image": input]))
+        let encoded = try encoder.prediction(from: encoderFeatures)
         guard let embedding = encoded.featureValue(for: "embeddings_flat")?.multiArrayValue,
-              let labels = encoded.featureValue(for: "pseudo_labels_flat")?.multiArrayValue else {
-            throw MediaError("The encoder did not return its gaze tensors.")
+              let labels = encoded.featureValue(for: "pseudo_labels_flat")?.multiArrayValue,
+              labels.count >= 12 else {
+            throw MediaError("编码模型输出不兼容：缺少视线张量。")
         }
         let pitch = labels[10].floatValue
         let yaw = labels[11].floatValue
@@ -96,9 +104,9 @@ final class EyeContactModel {
             "embeddings_flat": embedding, "pseudo_labels_flat": labels, "gaze_por": gaze,
         ]))
         guard let image = decoded.featureValue(for: "gaze_redirected_image")?.multiArrayValue,
-              image.dataType == .float32,
+              Self.isEyeImageTensor(image),
               let landmarks = decoded.featureValue(for: "gaze_landmarks")?.multiArrayValue,
-              landmarks.count == 24 else { throw MediaError("The decoder did not return an eye patch and landmarks.") }
+              landmarks.count == 24 else { throw MediaError("解码模型输出不兼容：预期 256 × 64 的眼区及 24 个关键点坐标。") }
         let lids = [0..<6, 6..<12].map { range in
             range.map { i in
                 CGPoint(x: (0.5 + landmarks[i].doubleValue) * 256,
@@ -106,6 +114,12 @@ final class EyeContactModel {
             }
         }
         return (image, lids)
+    }
+
+    // The decoder can also be supplied by the user. Do not index raw tensor
+    // storage until both the shape and the interleaving contract are known.
+    static func isEyeImageTensor(_ image: MLMultiArray) -> Bool {
+        image.dataType == .float32 && image.shape.map(\.intValue) == [1, 3, 64, 256]
     }
 
     private func fillInput(_ patch: CVPixelBuffer) throws {
@@ -135,4 +149,10 @@ final class EyeContactModel {
 func transition(_ radians: Double, from lowerDegrees: Double, to upperDegrees: Double) -> Float {
     let degrees = abs(radians) * 180 / .pi
     return Float(max(0, min(1, (degrees - lowerDegrees) / (upperDegrees - lowerDegrees))))
+}
+
+func softRamp(_ value: Double, from lower: Double, to upper: Double) -> Float {
+    guard value.isFinite else { return 0 }
+    let x = Float(max(0, min(1, (value - lower) / (upper - lower))))
+    return x * x * (3 - 2 * x)
 }

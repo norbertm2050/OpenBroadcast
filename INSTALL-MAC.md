@@ -1,6 +1,6 @@
 # Eye Contact 0.4.7：Apple Silicon Mac 安装、启用与验收
 
-适用于 **Apple 芯片、macOS 14 或以上**。0.4.7 的 ZIP 已内置四个 Core ML 模型和校准文件，不需要另下权重、安装 Python 或编译源码。此预览版未获 Apple 公证，不自带已签名的虚拟摄像头。会议输出可使用已启用的 **OBS Virtual Camera** 或 **GhaustCam**；已有能用的扩展就跳过 OBS 安装。OBS 方案免费，配置完不用运行 OBS，但要保留 OBS.app。
+适用于 **Apple 芯片、macOS 14 或以上**。0.4.7 的 ZIP 已内置四个 Core ML 模型和校准文件，不需要另下权重、安装 Python 或编译源码。此发行版未获 Apple 公证，不自带已签名的虚拟摄像头。会议输出可使用已启用的 **OBS Virtual Camera** 或 **GhaustCam**；已有能用的扩展就跳过 OBS 安装。OBS 方案免费，配置完不用运行 OBS，但要保留 OBS.app。
 
 ## 给其他电脑上的 Agent
 

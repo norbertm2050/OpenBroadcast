@@ -3,11 +3,35 @@ import CoreML
 import CoreVideo
 import Foundation
 
-private struct ImageRegion {
+private struct ImageRegion: Equatable {
     let x: Int
     let y: Int
     let width: Int
     let height: Int
+}
+
+// For an axis the supersampling weights depend only on source and target sizes,
+// not the face's position. Reuse the common plans without retaining a plan per frame.
+private struct AreaSpanCache {
+    struct Key: Hashable { let input: Int; let output: Int }
+    typealias Span = [(Int, Int)]
+    private var entries = [Key: [Span]]()
+    private var order = [Key]()
+    mutating func plan(input: Int, output: Int) -> [Span] {
+        let key = Key(input: input, output: output)
+        if let existing = entries[key] { return existing }
+        let spans: [Span] = (0..<output).map { destination in
+            let lo = destination * input
+            let hi = lo + input
+            return (lo / output...(hi - 1) / output).map { position in
+                (position, min(hi, (position + 1) * output) - max(lo, position * output))
+            }
+        }
+        if order.count >= 8 { entries.removeValue(forKey: order.removeFirst()) }
+        order.append(key)
+        entries[key] = spans
+        return spans
+    }
 }
 
 private struct DetectorCrop {
@@ -58,10 +82,14 @@ final class NativeGazeFrontend {
     private let geometry: NativeGazeGeometry
     private let detectorInput: MLMultiArray
     private let landmarkInput: MLMultiArray
+    private let detectorFeatures: MLDictionaryFeatureProvider
+    private let landmarkFeatures: MLDictionaryFeatureProvider
     private var previousLandmarks = [CGPoint]()
     private var previousSize = CGSize.zero
     private var missedDetections = 0
     private var framesUntilDetection = 0
+    private var spanCache = AreaSpanCache()
+    private var lastDetectorLayout: ImageRegion?
 
     init(resources: URL) throws {
         let resources = Self.frontendDirectory(in: resources)
@@ -70,6 +98,8 @@ final class NativeGazeFrontend {
         landmarkModel = try Self.loadModel("landmarks-126", resources: resources, units: .cpuOnly)
         detectorInput = try MLMultiArray(shape: [1, 3, 208, 368], dataType: .float32)
         landmarkInput = try MLMultiArray(shape: [1, 1, 80, 80], dataType: .float32)
+        detectorFeatures = try MLDictionaryFeatureProvider(dictionary: ["input": detectorInput])
+        landmarkFeatures = try MLDictionaryFeatureProvider(dictionary: ["input": landmarkInput])
     }
 
     static func isAvailable(in resources: URL) -> Bool {
@@ -132,7 +162,7 @@ final class NativeGazeFrontend {
         let full = ImageRegion(x: 0, y: 0, width: width, height: height)
         let layout = DetectorCrop(width: width, height: height)
         try fillDetectorInput(pixels, source: full, target: layout.region)
-        let prediction = try detector.prediction(from: MLDictionaryFeatureProvider(dictionary: ["input": detectorInput]))
+        let prediction = try detector.prediction(from: detectorFeatures)
         guard let scores = prediction.featureValue(for: "output_cov")?.multiArrayValue,
               let boxes = prediction.featureValue(for: "output_bbox")?.multiArrayValue,
               scores.count == 299, boxes.count == 1196 else {
@@ -158,7 +188,7 @@ final class NativeGazeFrontend {
 
     private func locate(in pixels: CVPixelBuffer, roi: ImageRegion, boxes: [CGRect]) throws -> NativeFaceObservation {
         try fillLandmarkInput(pixels, source: roi)
-        let locations = try landmarkModel.prediction(from: MLDictionaryFeatureProvider(dictionary: ["input": landmarkInput]))
+        let locations = try landmarkModel.prediction(from: landmarkFeatures)
         guard let coordinates = locations.featureValue(for: "kpts")?.multiArrayValue, coordinates.count == 252,
               let confidence = locations.featureValue(for: "confidence")?.multiArrayValue, confidence.count == 126 else {
             throw MediaError("The NVIDIA landmark model did not return its coordinates and confidence.")
@@ -187,14 +217,15 @@ final class NativeGazeFrontend {
         var candidates = [Candidate]()
         for index in 0..<299 {
             let score = scores[index].floatValue
-            guard score >= 0.1 else { continue }
+            guard score.isFinite, score >= 0.1 else { continue }
             let x = Float(index % 23 * 16) + 0.5
             let y = Float(index / 23 * 16) + 0.5
             let left = x.addingProduct(-35, boxes[index].floatValue)
             let top = y.addingProduct(-35, boxes[index + 299].floatValue)
             let right = x.addingProduct(35, boxes[index + 598].floatValue)
             let bottom = y.addingProduct(35, boxes[index + 897].floatValue)
-            guard right > left, bottom > top else { continue }
+            guard left.isFinite, top.isFinite, right.isFinite, bottom.isFinite,
+                  right > left, bottom > top else { continue }
             candidates.append(Candidate(bounds: SIMD4(left, top, right - left, bottom - top), confidence: score))
         }
         // The original density cutoff includes the seed, so each connected IoU group is a cluster.
@@ -217,23 +248,35 @@ final class NativeGazeFrontend {
                 }
             }
             let box = coordinates / weight
-            let x = max(0, (box.x - layout.offsetX) / layout.scaleX)
-            let y = max(0, (box.y - layout.offsetY) / layout.scaleY)
-            let w = min(box.z / layout.scaleX, Float(width) - x)
-            let h = min(box.w / layout.scaleY, Float(height) - y)
-            if h > 0 && w / h >= 0.25 && w / h <= 4 {
-                rectangles.append(CGRect(x: Double(x), y: Double(y), width: Double(w), height: Double(h)))
+            let x0 = (box.x - layout.offsetX) / layout.scaleX
+            let y0 = (box.y - layout.offsetY) / layout.scaleY
+            let x1 = (box.x + box.z - layout.offsetX) / layout.scaleX
+            let y1 = (box.y + box.w - layout.offsetY) / layout.scaleY
+            if let rect = clippedBox(x0: x0, y0: y0, x1: x1, y1: y1, width: width, height: height) {
+                rectangles.append(rect)
             }
         }
         return rectangles
+    }
+
+    // Clamp the two edges, not just the origin. Reusing the unclipped width
+    // would shift a partial face inward and can even resurrect a wholly offscreen box.
+    static func clippedBox(x0: Float, y0: Float, x1: Float, y1: Float, width: Int, height: Int) -> CGRect? {
+        guard x0.isFinite, y0.isFinite, x1.isFinite, y1.isFinite else { return nil }
+        let x = max(0, x0), y = max(0, y0)
+        let w = min(x1, Float(width)) - x
+        let h = min(y1, Float(height)) - y
+        guard w > 0, h > 0, w / h >= 0.25, w / h <= 4 else { return nil }
+        return CGRect(x: Double(x), y: Double(y), width: Double(w), height: Double(h))
     }
 
     private static func landmarkCrop(centerX: CGFloat, centerY: CGFloat, side: CGFloat,
                                      width: Int, height: Int) -> ImageRegion? {
         let size = side.rounded()
         guard size.isFinite, size >= 2, size < CGFloat(max(width, height) * 4) else { return nil }
-        let x = Int((centerX - size / 2).rounded())
-        let y = Int((centerY - size / 2).rounded())
+        let left = (centerX - size / 2).rounded(), top = (centerY - size / 2).rounded()
+        guard left > -size, left < CGFloat(width), top > -size, top < CGFloat(height) else { return nil }
+        let x = Int(left), y = Int(top)
         let sidePixels = Int(size)
         guard x < width, y < height, x + sidePixels > 0, y + sidePixels > 0 else { return nil }
         return ImageRegion(x: x, y: y, width: sidePixels, height: sidePixels)
@@ -242,8 +285,13 @@ final class NativeGazeFrontend {
     private func fillDetectorInput(_ pixels: CVPixelBuffer, source: ImageRegion, target: ImageRegion) throws {
         let data = detectorInput.dataPointer.assumingMemoryBound(to: Float.self)
         let planeSize = 368 * 208
-        data.update(repeating: 0, count: planeSize * 3)
-        try Self.resample(pixels, source: source, width: target.width, height: target.height) { x, y, bgr in
+        if lastDetectorLayout != target {
+            // The resampler overwrites the entire fitted rectangle. Clear its
+            // surrounding letterbox on first use or whenever the layout changes.
+            data.update(repeating: 0, count: planeSize * 3)
+            lastDetectorLayout = target
+        }
+        try resample(pixels, source: source, width: target.width, height: target.height) { x, y, bgr in
             let index = (target.y + y) * 368 + target.x + x
             // The detector binding is BGR, while the eye encoder binding is RGB.
             data[index] = Float(bgr.x) / 255
@@ -254,14 +302,17 @@ final class NativeGazeFrontend {
 
     private func fillLandmarkInput(_ pixels: CVPixelBuffer, source: ImageRegion) throws {
         let data = landmarkInput.dataPointer.assumingMemoryBound(to: Float.self)
-        try Self.resample(pixels, source: source, width: 80, height: 80) { x, y, bgr in
+        try resample(pixels, source: source, width: 80, height: 80) { x, y, bgr in
             data[y * 80 + x] = 0.114 * Float(bgr.x) + 0.587 * Float(bgr.y) + 0.299 * Float(bgr.z)
         }
     }
 
     // NPP supersampling integrates the footprint of each destination pixel.
-    private static func resample(_ buffer: CVPixelBuffer, source: ImageRegion, width: Int, height: Int,
+    private func resample(_ buffer: CVPixelBuffer, source: ImageRegion, width: Int, height: Int,
                                  write: (Int, Int, SIMD3<Int>) -> Void) throws {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else {
+            throw MediaError("The NVIDIA tracker requires a BGRA camera frame.")
+        }
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
             throw MediaError("Cannot read the camera frame.")
         }
@@ -272,18 +323,37 @@ final class NativeGazeFrontend {
         let stride = CVPixelBufferGetBytesPerRow(buffer)
         let sourceWidth = CVPixelBufferGetWidth(buffer)
         let sourceHeight = CVPixelBufferGetHeight(buffer)
-        func spans(_ input: Int, _ output: Int) -> [[(Int, Int)]] {
-            (0..<output).map { destination in
-                let lo = destination * input
-                let hi = lo + input
-                return (lo / output...(hi - 1) / output).map { position in
-                    (position, min(hi, (position + 1) * output) - max(lo, position * output))
+        let horizontal = spanCache.plan(input: source.width, output: width)
+        let vertical = spanCache.plan(input: source.height, output: height)
+        let divisor = source.width * source.height
+        // The common full-frame detection or tracked ROI is entirely in view. Prove
+        // bounds once rather than checking every pixel. The clipped fallback below
+        // keeps the exact black-border convention of the original resampler.
+        if divisor <= Int.max / 256 && source.x >= 0 && source.y >= 0
+            && source.width <= sourceWidth - source.x && source.height <= sourceHeight - source.y {
+            let origin = bytes + source.y * stride + source.x * 4
+            for (y, rows) in vertical.enumerated() {
+                for (x, columns) in horizontal.enumerated() {
+                    var blue = 0, green = 0, red = 0
+                    for (row, wy) in rows {
+                        let address = origin + row * stride
+                        for (column, wx) in columns {
+                            let offset = column &* 4
+                            let weight = wx &* wy
+                            // The sum of all integer weights is divisor. The guard
+                            // above also leaves room for the rounding bias.
+                            blue = blue &+ (Int(address[offset]) &* weight)
+                            green = green &+ (Int(address[offset &+ 1]) &* weight)
+                            red = red &+ (Int(address[offset &+ 2]) &* weight)
+                        }
+                    }
+                    write(x, y, SIMD3((blue + divisor / 2) / divisor,
+                                      (green + divisor / 2) / divisor,
+                                      (red + divisor / 2) / divisor))
                 }
             }
+            return
         }
-        let horizontal = spans(source.width, width)
-        let vertical = spans(source.height, height)
-        let divisor = source.width * source.height
         for (y, rows) in vertical.enumerated() {
             for (x, columns) in horizontal.enumerated() {
                 var blue = 0, green = 0, red = 0
